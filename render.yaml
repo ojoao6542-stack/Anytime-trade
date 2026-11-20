@@ -1,0 +1,21 @@
+services:
+  - type: web
+    name: kalshi-btc-anytime-paper
+    runtime: python
+    plan: starter
+    buildCommand: python -m compileall -q app.py engine.py strategy.py forecast_test.py
+    startCommand: python app.py
+    healthCheckPath: /health
+    disk:
+      name: anytime-data
+      mountPath: /var/data
+      sizeGB: 1
+    envVars:
+      - key: ANYTIME_DB_PATH
+        value: /var/data/anytime.sqlite3
+      - key: DASHBOARD_PASSWORD
+        generateValue: true
+      - key: DAILY_LOSS_LIMIT
+        value: "250"
+      - key: HOST
+        value: 0.0.0.0
