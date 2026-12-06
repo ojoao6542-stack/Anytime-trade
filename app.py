@@ -14,6 +14,7 @@ from http.cookies import SimpleCookie, CookieError
 from datetime import datetime, timezone
 
 import engine
+import live
 import confidence
 import forecast_test
 from strategy import BLOCK, MIN_TRAIN
@@ -81,7 +82,7 @@ def snapshot():
             curve.append(round(curve[-1] + settled[0], 6))
         chart_results = c.execute("""SELECT pnl FROM observations WHERE account=? AND pnl IS NOT NULL
                                      AND json_extract(snap,'$.family')='candles_v1' ORDER BY settled,id""",(aid,)).fetchall()
-        return dict(entry_confidence=confidence.report(c,aid), session=a["session"], current_rule=stats([r for r in closed if r["entry_rule"]==engine.ENTRY_RULE]),forecast_test=forecast_test.summary(c,aid),chart_results=stats(chart_results), source=engine.price_source(),equity=curve,chart=json.loads(cached[0]) if cached else None,account=aid,cash=a["cash"],enabled=bool(a["enabled"]),status=a["reason"],age=ages,
+        return dict(execution=live.execution.snapshot(c), entry_confidence=confidence.report(c,aid), session=a["session"], current_rule=stats([r for r in closed if r["entry_rule"]==engine.ENTRY_RULE]),forecast_test=forecast_test.summary(c,aid),chart_results=stats(chart_results), source=engine.price_source(),equity=curve,chart=json.loads(cached[0]) if cached else None,account=aid,cash=a["cash"],enabled=bool(a["enabled"]),status=a["reason"],age=ages,
                     btc=a["btc"],today=engine.daily(c,aid,time.time()),daily_limit=engine.DAILY,
                     cap=50,target=m["cap"],active=m["active_name"],seen=m["seen"],review=m["last_review"],
                     learning=(f"Forward test {m['epoch']} · {progress} of {BLOCK} markets"
@@ -100,6 +101,9 @@ def control(action, expected):
             if engine.pending(c, a["id"]):
                 return 409,"Pause and wait for the tracked market to settle before resetting."
             engine.new_session(c)
+            if live.execution.mode in ("live", "check") and not a["enabled"]:
+                c.execute("UPDATE anytime_accounts SET enabled=0, reason='Paused' WHERE id=?",
+                          (engine.account(c)["id"],))
         elif action in ("pause","resume"):
             c.execute("UPDATE anytime_accounts SET enabled=?,reason=? WHERE id=?",
                       (action=="resume","Waiting for next scan" if action=="resume" else "Paused",a["id"]))
@@ -230,6 +234,9 @@ def main():
     host=os.getenv("HOST","0.0.0.0" if os.getenv("RENDER") else "127.0.0.1")
     if host not in ("127.0.0.1","localhost","::1") and not os.getenv("DASHBOARD_PASSWORD"):
         raise SystemExit("Set DASHBOARD_PASSWORD to run on a public interface.")
+    live.execution = live.Execution.from_env()
+    if live.execution.mode == "live" and os.getenv("RENDER"):
+        live.check_render_disk(engine.PATH)
     engine.init()
     server=ThreadingHTTPServer((host,int(os.getenv("PORT","8501"))),Handler)
     stop=threading.Event()

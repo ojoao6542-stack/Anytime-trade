@@ -11,20 +11,26 @@
 .plotbox output{font-size:13px;color:#bacbd0}
 .plotbox svg text{font:11px system-ui;fill:#afc4cb}
 </style></head><body><main>
-<header><small>KXBTC15M · Paper trading</small><h1>Bitcoin Anytime</h1><p id="connection" role="status">Connecting to the worker…</p><div class="cards" id="cards"></div><p id="status"></p><small id="market"></small></header>
+<header><small id="mode">KXBTC15M · Connecting</small><h1>Bitcoin Anytime</h1><p id="connection" role="status">Connecting to the worker…</p><p id="status"></p><small id="market"></small><p><button id="toggle" disabled>Pause entries</button></p><p id="error" role="alert"></p></header>
+<section id="live-panel" hidden><h2 id="live-heading">Kalshi orders</h2>
+<p id="live-connection"></p><p id="live-budget"></p><p id="live-controls"></p>
+<details id="order-history"><summary>Recent Kalshi orders</summary>
+<div class="scroll"><table><thead><tr><th>Time (local)</th><th>Market</th><th>Side</th><th>Limit</th><th>Filled / sent</th><th>Contract cost</th><th>Fees</th><th>Status</th><th>Order reference</th></tr></thead><tbody id="live-orders"></tbody></table></div>
+<p id="live-empty"></p></details></section>
+<section><h2>Paper account</h2><div class="cards" id="cards"></div><small>Simulated strategy entries and results.</small></section>
 <section><div class="chartrow"><h2>Bitcoin price</h2><span class="range" aria-label="Chart time range"><button id="hour" aria-pressed="false">1h</button> <button id="three" aria-pressed="true">3h</button></span></div>
 <div class="plotbox"><strong class="chartvalue" id="btcvalue">—</strong><output id="btclegend">Waiting for closed candles</output><svg id="btcplot" role="img" aria-label="Bitcoin price from completed five-minute candles"></svg></div>
 <p id="chart"></p><small id="moves"></small></section>
 <section><h2>Paper account performance</h2><div class="plotbox"><strong class="chartvalue" id="eqvalue">—</strong><output id="eqlegend">Starting balance</output><svg id="eqplot" role="img" aria-label="Paper account balance by settled trade"></svg></div><small>Starts at $500. Paper P/L excludes fees and slippage.</small><p id="performance-details"></p></section>
-<section><h2>Open positions</h2><p id="exposure"></p><div id="positions"></div></section>
+<section><h2>Open paper positions</h2><p id="exposure"></p><div id="positions"></div></section>
 <section><h2>Chart strategy</h2><p id="chartresults"></p><small>Entries are eligible from open until close at any tradable price. The required forecast margin is 12 percentage points or half the distance to $1, whichever is smaller.</small></section>
 <section><h2>Forecast accuracy</h2><p id="forecast-progress"></p><p id="forecast-scores"></p><small>First valid forecast with 4:30–5:00 left. Lower Brier scores indicate better forecasts. Market uses the ask for the model’s favored side.</small><p><a href="/forecasts.csv">Download forecast history</a></p></section>
 <section><h2>Model and risk</h2><p id="learning"></p><p id="cap"></p><small id="review"></small></section>
-<section><small>All 15 minutes · Any contract price</small><p id="rule-results"></p><h2>Daily trades</h2><label>Entry date (New Orleans) <select id="trade-day"></select></label><p id="day-profit"></p><div class="scroll"><table><thead><tr><th>#</th><th>Opened</th><th>Side</th><th>Entry</th><th>Forecast</th><th>At risk</th><th>Result</th><th>P/L</th></tr></thead><tbody id="trades"></tbody></table></div><p id="empty"></p><a href="/trades.csv">Download trades, including archived accounts (CSV)</a></section>
+<section><small>All 15 minutes · Any contract price</small><p id="rule-results"></p><h2>Daily paper trades</h2><label>Entry date (New Orleans) <select id="trade-day"></select></label><p id="day-profit"></p><div class="scroll"><table><thead><tr><th>#</th><th>Opened</th><th>Side</th><th>Entry</th><th>Forecast</th><th>At risk</th><th>Result</th><th>P/L</th></tr></thead><tbody id="trades"></tbody></table></div><p id="empty"></p><a href="/trades.csv">Download trades, including archived accounts (CSV)</a></section>
 <section><h2>Confidence at entry</h2><p id="confidence-phase"></p>
 <div class="scroll"><table><thead><tr><th>Entry forecast</th><th>Trades</th><th>Raw avg.</th><th>Used avg.</th><th>Won</th></tr></thead><tbody id="confidence-bins"></tbody></table></div>
 <small>Settled paper entries recorded since this update, grouped by the forecast used to enter.</small></section>
-<section><h2>Account controls</h2><p id="account"></p><button id="toggle" disabled>Pause</button> <button id="refresh">Refresh</button><p id="error" role="alert"></p><details><summary>Archive and reset</summary><p>Start a fresh $500 paper account and restart learning. Previous trades stay in the CSV. Pause first if a market is pending.</p><button id="reset" disabled>Archive and restart</button></details></section>
+<section><h2>Account controls</h2><p id="account"></p><button id="refresh">Refresh</button><details><summary>Archive and reset</summary><p>Start a fresh $500 paper account and restart learning. Previous trades stay in the CSV. Pause first if a market is pending.</p><button id="reset" disabled>Archive and restart</button></details></section>
 </main><script>
 const el=id=>document.getElementById(id), usd=n=>n.toLocaleString("en-US",{style:"currency",currency:"USD"}), pct=n=>n==null?"—":n+"%";let state;
 let hours=3;
@@ -109,7 +115,24 @@ function showConfidence(report) {
     " · An 80% raw forecast currently becomes "+(50+30*report.active).toFixed(1)+"%"+note;
   rows("confidence-bins",report.bins.map(b=>[b.band,b.trades,b.raw+"%",b.used+"%",b.won+"%"]));
 }
-function paint(s){state=s;showConfidence(s.entry_confidence);graphs(s);el("connection").textContent=(s.age===null?"Worker starting":s.age>50?"Worker heartbeat overdue":"Worker online")+" · "+(s.enabled?"Trading enabled":"Paused");
+function showExecution(x, enabled){
+  const names={paper:"Paper trading",check:"Connection check · paper trading",live:"LIVE · real money"};
+  el("mode").textContent="KXBTC15M · "+names[x.mode];
+  el("live-panel").hidden=x.mode==="paper" && !x.orders.length;
+  const cash=n=>n==null?"—":usd(n/1000000);
+  el("live-heading").textContent=x.mode==="live"?"Real-money orders":"Kalshi account";
+  el("live-connection").textContent=x.mode==="paper"?"Saved order history":x.connection+
+    (x.balance_at?" · Last available balance "+cash(x.balance)+" at "+new Date(x.balance_at*1000).toLocaleTimeString():"");
+  el("live-budget").textContent=x.mode==="live"?"Max per order "+cash(x.per_order)+" · UTC daily spend cap "+cash(x.per_day)+
+    " · Used or reserved today "+cash(x.used)+". Caps cover contract cost. Kalshi fees are additional.":"";
+  el("live-controls").textContent=x.mode==="live"?(enabled?"New qualifying signals can place real orders.":"Real-money entries paused.") :
+    x.mode==="check"?"Balance checks and order-history reads only.":"";
+  el("live-empty").textContent=x.orders.length?"":"No real-money orders recorded.";
+  rows("live-orders",x.orders.map(o=>[new Date(o.opened*1000).toLocaleString(),o.ticker,o.side,
+    (Number(o.price)*100).toFixed(2)+"¢",(o.filled==null?"—":Number(o.filled))+" / "+o.requested,
+    cash(o.principal),cash(o.fees),o.state+(o.details?" · "+o.details:""),o.exchange_id||o.client_id]));
+}
+function paint(s){state=s;showExecution(s.execution,s.enabled);showConfidence(s.entry_confidence);graphs(s);el("connection").textContent=(s.age===null?"Worker starting":s.age>50?"Worker heartbeat overdue":"Worker online")+" · "+(s.enabled?"Trading enabled":"Paused");
 el("cards").replaceChildren(...[["Available paper cash",usd(s.cash)],["Realized P/L",usd(s.all.net)],["Win rate",pct(s.all.rate)],["Settled trades",s.all.count]].map(([k,v])=>{let d=document.createElement("div");d.className="card";let l=document.createElement("small"),b=document.createElement("strong");l.textContent=k;b.textContent=v;d.append(l,b);return d}));
 el("performance-details").textContent="Average P/L per settled trade: "+(s.all.per_trade===null?"—":usd(s.all.per_trade))+" · Maximum drawdown: "+usd(s.all.drawdown);
 el("chart").textContent=s.chart?"Near-term direction: "+s.chart.direction:"Waiting for current three-hour chart";
@@ -125,8 +148,8 @@ el("forecast-scores").textContent=Object.entries(labels).map(([key,label])=>labe
 el("learning").textContent="Shadow calibration: "+s.active+" · "+s.learning;el("cap").textContent="Paper trade range $20–"+usd(s.cap)+" · Current sizing target "+usd(s.target)+" · Daily loss limit "+usd(s.daily_limit)+" · Today (UTC) "+usd(s.today);
 let r=s.review;el("review").textContent=r?"Round "+r.round+" · "+(r.promoted?"Candidate promoted":"Current model retained")+" · Candidate "+usd(r.rival.net)+" · Current model at review "+usd(r.rival.reference_net)+" · $20 test budgets.":"The first comparison uses 40 new settled markets after 30 training markets.";
 updateDailyTrades(s.daily_trades,s.account);
-el("account").textContent="Session "+s.session+" · "+s.archives+" archived";el("toggle").textContent=s.enabled?"Pause entries":"Resume entries";el("toggle").disabled=false;el("reset").disabled=false}
+el("account").textContent="Session "+s.session+" · "+s.archives+" archived";el("toggle").textContent=s.execution.mode==="live"?(s.enabled?"Pause real and paper entries":"Resume real and paper entries"):(s.enabled?"Pause entries":"Resume entries");el("toggle").disabled=false;el("reset").disabled=false}
 async function refresh(){try{let res=await fetch("/state");if(res.status===401){location.replace("/login");return}if(!res.ok)throw Error();paint(await res.json())}catch{el("connection").textContent="Dashboard disconnected · reconnecting"}}
 async function act(action){try{let res=await fetch("/control",{method:"POST",headers:{"Content-Type":"application/json","X-Anytime-Control":"1"},body:JSON.stringify({action,account:state.account})});el("error").textContent=res.ok?"":await res.text();await refresh()}catch{el("error").textContent="Could not save. Refresh and try again."}}
-el("toggle").onclick=()=>act(state.enabled?"pause":"resume");el("refresh").onclick=refresh;el("reset").onclick=()=>{if(confirm("Archive this Anytime account and restart at $500?"))act("reset")};refresh();setInterval(refresh,10000);
+el("toggle").onclick=()=>{if(!state.enabled && state.execution.mode==="live" && !confirm("Resume automatic orders with real money?"))return;act(state.enabled?"pause":"resume")};el("refresh").onclick=refresh;el("reset").onclick=()=>{if(confirm("Archive this Anytime account and restart at $500?"))act("reset")};refresh();setInterval(refresh,10000);
 </script></body></html>

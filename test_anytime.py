@@ -96,7 +96,8 @@ class PaperTest(unittest.TestCase):
         self.enterContext(patch.object(e,"PATH",tmp.name+"/v5.sqlite3"))
         self.enterContext(patch.object(e,"DAILY",60))
         e.init()
-        self.now = time.time()
+        # Market timestamps are encoded as ISO strings with microsecond precision.
+        self.now = datetime.now(timezone.utc).timestamp()
         self.market = dict(ticker="KXBTC15M-TEST",floor_strike=98,
                            yes_ask_dollars="0.5000", no_ask_dollars="0.5100",
                            yes_bid_size_fp="500",yes_ask_size_fp="500")

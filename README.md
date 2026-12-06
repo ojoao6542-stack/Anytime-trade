@@ -1,19 +1,50 @@
-# Bitcoin Anytime
+# Bitcoin Anytime for Kalshi
 
-Anytime runs a single $500 paper account on Kalshi’s 15-minute Bitcoin markets (KXBTC15M). It evaluates a candidate forecast against its own current model on new markets.
+This version can automatically place real-money limit orders on the primary Kalshi account for the KXBTC15M strategy. It starts in **paper** mode. Your existing Anytime database, model and paper dashboard are compatible. Only new qualifying paper entries observed while live execution is enabled can trigger a real order.
 
-## Start on Render
+## Update your existing Render service
 
-1. On iPhone, tap the ZIP in Files to extract it. Create a new GitHub repository, upload the extracted files, and commit them. Place `render.yaml`, `app.py`, `engine.py`, `strategy.py`, `forecast_test.py`, and `dashboard.html` at the repository root.
-2. In Render choose **New → Blueprint**, select that new repository, and review the service before creating it. The included configuration requests one **paid Starter web service** and a **1 GB persistent disk**.
-3. In the new service’s **Environment** settings, copy the generated `DASHBOARD_PASSWORD`. Open the service URL in Safari and enter it. You can use **Share → Add to Home Screen** for quick access. Once deployed, the service runs with the phone closed.
-4. Look for **Worker online**. The status line shows why an entry is waiting.
+1. Extract this ZIP. Upload the files at the root of the GitHub repository connected to your **Anytime** service. Include the new `live.py` and `requirements.txt` alongside `app.py`. Keep your private key out of the repository.
+2. In that Render service's **Settings**, set **Build Command** to `python -m pip install -r requirements.txt` and **Start Command** to `python app.py`. Keep your existing `DASHBOARD_PASSWORD`.
+3. In **Disks**, confirm that the existing persistent disk is attached. Keep `ANYTIME_DB_PATH` pointing at the existing Anytime database on that disk. The included Blueprint uses `/var/data/anytime.sqlite3` on a disk mounted at `/var/data`. Use one Anytime instance and one ledger for this account. A second deployment with a different database would track its own daily spending.
+4. In **Environment → Secret Files**, add a secret file named `kalshi.key`. Paste the entire downloaded production PEM key, including its BEGIN and END lines, preserving line breaks. You can also use an existing secret file on this service by setting its actual path below.
+5. Add these **Environment Variables** to the same service. Render's **Key** box is on the left. **Value** is on the right.
+
+| Key | Value |
+| --- | --- |
+| `KALSHI_MODE` | `check` |
+| `KALSHI_API_KEY_ID` | The ID from the same production Kalshi key pair |
+| `KALSHI_PRIVATE_KEY_PATH` | `/etc/secrets/kalshi.key` |
+| `DASHBOARD_PASSWORD` | Keep the existing dashboard password |
+
+6. Save, deploy the new commit, and open your dashboard. **Production balance verified** with the expected balance confirms access to the primary account. In `check` mode, the strategy still paper trades, and private Kalshi calls only read balances or reconcile earlier orders.
+7. When you want to activate automatic orders, set the following variables and deploy. The first new qualifying entry can submit immediately if the dashboard shows entries enabled. If entries are paused, the dashboard's **Resume real and paper entries** button enables them.
+
+| Key | Value |
+| --- | --- |
+| `LIVE_MAX_ORDER_USD` | Your maximum contract purchase amount per order, in dollars |
+| `LIVE_MAX_DAILY_SPEND_USD` | Your maximum total contract purchase amount per UTC day, in dollars |
+| `KALSHI_MODE` | `live` |
+
+Enter amounts as positive numbers in dollars and cents without a dollar sign. You choose both limits. They apply to **contract cost before fees**. Kalshi's actual fees appear separately and add to your total cash outlay. The strategy's entry threshold uses the quoted price before fees. Daily spend counts purchases and pending reservations. Wins do not replenish it. The older `DAILY_LOSS_LIMIT` setting applies to the paper strategy and is separate from the live spending caps.
+
+For Kalshi credentials, open your production account's **Account & security → API Keys**. The bot uses `read` for its portfolio calls and `write::trade` for orders. A balance check verifies read access to the balance. A key restricted to balance reads cannot trade. Store the private key only in the service's secret file. [Kalshi API keys](https://docs.kalshi.com/getting_started/api_keys) · [Render secret files](https://render.com/docs/configure-environment-variables) · [Render persistent disks](https://render.com/docs/disks)
+
+## Real orders and fills
+
+The live worker acts on the existing strategy's calibrated entry. The paper strategy must qualify at its existing size, then live sizing takes the smallest amount allowed by that signal, available Kalshi balance, and your live caps. The live order can be smaller than the paper strategy's $20 minimum. It buys whole contracts with an immediate-or-cancel limit at the signal price. For a NO entry at 40¢, the exchange receives a YES-book ask at 60¢. The worker skips stale signals, insufficient budgets, and markets already showing a position or resting order on the primary account. Another bot trading the same account at the same instant can still affect its net position.
+
+**Pause real and paper entries** stops new submissions. A request already sent can still fill. **Check** mode keeps reading confirmations for outstanding attempts. **Paper** mode makes no private API calls. The dashboard's recent Kalshi orders show full, partial, unfilled, rejected, skipped and unconfirmed attempts. Prices in the Limit column are the maximum per-contract purchase price for the displayed side. Actual contract cost and fees come from matched exchange fills. The paper performance charts and P/L are simulated.
+
+Each attempted order has a client ID recorded before sending. If a response is lost, the worker searches Kalshi's order history and reads the fills. It never resends that ticker, including after restart or paper reset. An ambiguous attempt reserves its maximum principal for its original UTC submission day until confirmed. A missing exchange record remains marked **unconfirmed**. Its reference can be checked against Kalshi order history. Archive and reset applies to paper cash and learning. The live order journal and current day's spending persist.
+
+For a fresh installation, the included Render Blueprint provisions a paid Starter service with a 1 GB persistent disk in paper mode. For an upgrade, change the existing service using the steps above to keep its disk and history.
 
 ## Entry rules
 
 Anytime can enter once per market from open until just before close, including the final minute. Every whole-cent ask from 1¢ through 99¢ is eligible when quoted depth, spread (up to 10¢), chart direction, available risk budget and adjusted forecast qualify. The required forecast advantage is the smaller of 12 percentage points and half the distance between the ask and $1. A 50¢ ask requires 62%, a 90¢ ask requires 95%, and a 99¢ ask requires 99.5%. These margins are experimental. Paper results assume the displayed ask, zero fees and no slippage. The worker polls periodically and can miss short-lived quotes.
 
-The default signal uses three hours of completed five-minute Coinbase BTC-USD candles and a fresh Coinbase spot price. Kalshi supplies the market, strike, quote, and final settlement. Coinbase spot is a proxy for the settlement index. If you have licensed CF Benchmarks access, the existing optional `CFB_USERNAME` and `CFB_API_KEY` settings select BRTI for spot. The application only reads market data. It has no Kalshi order-placement route.
+The default signal uses three hours of completed five-minute Coinbase BTC-USD candles and a fresh Coinbase spot price. Kalshi supplies the market, strike, quote, and final settlement. Coinbase spot is a proxy for the settlement index. If you have licensed CF Benchmarks access, the existing optional `CFB_USERNAME` and `CFB_API_KEY` settings select BRTI for spot. In paper mode the application uses only public Kalshi market data.
 
 ## Model selection and sizing
 
@@ -34,6 +65,7 @@ The dashboard shows Anytime’s available cash, open positions, equity, realized
 Use Python 3.11 or later with system timezone data. Run this command from the extracted directory.
 
 ```sh
+python -m pip install -r requirements.txt
 python app.py
 ```
 

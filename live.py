@@ -1,0 +1,349 @@
+"""Production execution for fresh Anytime signals; the paper ledger stays independent."""
+import base64
+import json
+import os
+import time
+import uuid
+from decimal import Decimal, InvalidOperation
+from http.client import HTTPException
+from pathlib import Path
+from urllib.error import HTTPError
+from urllib.parse import quote, urlencode
+from urllib.request import HTTPRedirectHandler, Request, build_opener
+
+API_ROOT = "https://external-api.kalshi.com"
+API_PATH = "/trade-api/v2"
+MICROS = 1_000_000
+FRESH_SECONDS = 12
+
+
+def number(value):
+    try:
+        n = Decimal(str(value))
+    except InvalidOperation as exc:
+        raise ValueError("Invalid numeric value") from exc
+    if not n.is_finite() or n < 0:
+        raise ValueError("Invalid numeric value")
+    return n
+
+
+def micros(value):
+    n = number(value) * MICROS
+    if n != n.to_integral_value() or n > 2**63 - 1:
+        raise ValueError("Unsupported dollar amount")
+    return int(n)
+
+
+def limit_setting(name):
+    try:
+        value = micros(os.environ[name])
+        if value < 10_000 or value % 10_000:
+            raise ValueError()
+        return value
+    except (KeyError, ValueError, ArithmeticError):
+        raise ValueError(f"Set {name} to a positive dollar amount in whole cents.") from None
+
+
+class APIError(Exception):
+    def __init__(self, status, operation):
+        self.status = status
+        super().__init__(f"Kalshi returned HTTP {status} for {operation}")
+
+
+class NoRedirect(HTTPRedirectHandler):
+    def redirect_request(self, *args):
+        return None
+
+
+class Kalshi:
+    def __init__(self, key_id, key):
+        self.key_id = key_id
+        self.key = key
+        self.opener = build_opener(NoRedirect())
+
+    @classmethod
+    def from_env(cls):
+        from cryptography.hazmat.primitives import serialization
+        from cryptography.hazmat.primitives.asymmetric import ed25519, rsa
+        key_id = os.getenv("KALSHI_API_KEY_ID", "").strip()
+        if not key_id:
+            raise ValueError("Set KALSHI_API_KEY_ID to your production API key ID.")
+        path = os.getenv("KALSHI_PRIVATE_KEY_PATH", "/etc/secrets/kalshi.key")
+        try:
+            key = serialization.load_pem_private_key(Path(path).read_bytes(), password=None)
+        except (OSError, ValueError, TypeError):
+            raise ValueError("Cannot load the private key. Check KALSHI_PRIVATE_KEY_PATH and the complete PEM file.") from None
+        if not isinstance(key, (rsa.RSAPrivateKey, ed25519.Ed25519PrivateKey)):
+            raise ValueError("The Kalshi private key must use RSA or Ed25519.")
+        return cls(key_id, key)
+
+    def call(self, method, path, *, query=None, body=None):
+        from cryptography.hazmat.primitives import hashes
+        from cryptography.hazmat.primitives.asymmetric import ed25519, padding
+        ts = str(int(time.time() * 1000))
+        message = (ts + method + API_PATH + path).encode()
+        if isinstance(self.key, ed25519.Ed25519PrivateKey):
+            signature = self.key.sign(message)
+        else:
+            sha = hashes.SHA256()
+            pss = padding.PSS(mgf=padding.MGF1(sha), salt_length=sha.digest_size)
+            signature = self.key.sign(message, pss, sha)
+        url = API_ROOT + API_PATH + path
+        if query:
+            url += "?" + urlencode(query)
+        request = Request(url, method=method, data=json.dumps(body).encode() if body is not None else None,
+                          headers={"KALSHI-ACCESS-KEY": self.key_id,
+                                   "KALSHI-ACCESS-SIGNATURE": base64.b64encode(signature).decode(),
+                                   "KALSHI-ACCESS-TIMESTAMP": ts, "Content-Type": "application/json",
+                                   "Accept": "application/json", "User-Agent": "BTC-Anytime/1"})
+        try:
+            with self.opener.open(request, timeout=5) as response:
+                data = json.load(response)
+                if not isinstance(data, dict):
+                    raise ValueError("Unexpected Kalshi response")
+                return data
+        except HTTPError as exc:
+            exc.close()
+            raise APIError(exc.code, path) from None
+
+    def pages(self, path, field, **filters):
+        query = dict(subaccount=0, limit=100, **filters)
+        seen = set()
+        while True:
+            data = self.call("GET", path, query=query)
+            if not isinstance(data[field], list):
+                raise ValueError("Invalid page of Kalshi records")
+            yield from data[field]
+            cursor = data.get("cursor") if field == "market_positions" else data["cursor"]
+            if not cursor:
+                break
+            if cursor in seen:
+                raise ValueError("Repeated Kalshi pagination cursor")
+            query["cursor"] = cursor
+            seen.add(cursor)
+
+
+READ_ERRORS = (APIError, OSError, HTTPException, KeyError, ValueError, TypeError, ArithmeticError)
+
+
+def issue(exc):
+    return str(exc) if isinstance(exc, APIError) else "Could not verify Kalshi data (" + type(exc).__name__ + ")"
+
+
+def check_render_disk(db_path):
+    # Render persistent disks are mounted volumes. Walk ancestors to support custom mount paths.
+    parent = Path(db_path).resolve().parent
+    ancestors = {parent, *parent.parents} - {Path("/")}
+    if any(os.path.ismount(p) for p in ancestors):
+        return
+    # Linux bind mounts can share their parent filesystem's device number.
+    mounts = Path("/proc/self/mountinfo")
+    if mounts.is_file():
+        for line in mounts.read_text().splitlines():
+            if Path(line.split()[4].replace(r"\040", " ")) in ancestors:
+                return
+    raise ValueError("Live mode requires ANYTIME_DB_PATH on your Render persistent disk, "
+                     "for example /var/data/anytime.sqlite3 on a disk mounted at /var/data.")
+
+
+def init(c):
+    c.execute("""CREATE TABLE IF NOT EXISTS live_orders (
+        ticker TEXT PRIMARY KEY, client_id TEXT NOT NULL UNIQUE, opened REAL NOT NULL,
+        side TEXT NOT NULL, price TEXT NOT NULL, requested INTEGER NOT NULL DEFAULT 0,
+        reserved INTEGER NOT NULL DEFAULT 0, state TEXT NOT NULL, details TEXT NOT NULL DEFAULT '',
+        exchange_id TEXT, filled TEXT, principal INTEGER, fees INTEGER, checked REAL NOT NULL DEFAULT 0)""")
+    c.execute("CREATE INDEX IF NOT EXISTS live_orders_by_time ON live_orders(opened)")
+
+
+def day_used(c, now):
+    start = now - now % 86400
+    return c.execute("""SELECT COALESCE(SUM(COALESCE(principal,reserved)),0) FROM live_orders
+                        WHERE opened>=? AND opened<?""", (start, start + 86400)).fetchone()[0]
+
+
+def order_body(ticker, side, price, count, client_id):
+    yes_price = price if side == "YES" else 1 - price
+    return dict(ticker=ticker, side="bid" if side == "YES" else "ask", price=f"{yes_price:.4f}",
+                count=f"{count}.00", time_in_force="immediate_or_cancel", subaccount=0,
+                self_trade_prevention_type="taker_at_cross", client_order_id=client_id)
+
+
+class Execution:
+    def __init__(self, mode="paper", api=None, per_order=0, per_day=0):
+        self.mode, self.api = mode, api
+        self.per_order, self.per_day = per_order, per_day
+        self.balance = None
+        self.balance_at = None
+        self.connection = "Waiting for the first balance check"
+        self.next_check = 0
+
+    @classmethod
+    def from_env(cls):
+        mode = os.getenv("KALSHI_MODE", "paper").strip().lower()
+        if mode == "paper":
+            return cls()
+        if mode not in ("check", "live"):
+            raise ValueError("KALSHI_MODE must be paper, check or live.")
+        if not os.getenv("DASHBOARD_PASSWORD"):
+            raise ValueError("Set DASHBOARD_PASSWORD for access to your Kalshi account dashboard.")
+        per_order = limit_setting("LIVE_MAX_ORDER_USD") if mode == "live" else 0
+        per_day = limit_setting("LIVE_MAX_DAILY_SPEND_USD") if mode == "live" else 0
+        try:
+            api = Kalshi.from_env()
+        except ValueError as exc:
+            if mode == "live":
+                raise
+            check = cls("check")
+            check.connection = str(exc)
+            return check
+        return cls(mode, api, per_order, per_day)
+
+    def read_balance(self):
+        data = self.api.call("GET", "/portfolio/balance", query={"subaccount": 0})
+        cash = micros(data["balance_dollars"]) if "balance_dollars" in data else micros(number(data["balance"]) / 100)
+        self.balance = cash
+        self.balance_at = time.time()
+        self.connection = "Production balance verified"
+        return cash
+
+    def on_signal(self, db, account, ticker, close, sampled, order):
+        if self.mode != "live":
+            return
+        if not ticker.startswith("KXBTC15M-") or order["side"] not in ("YES", "NO"):
+            return
+        price = number(order["price"])
+        if not 0 < price < 1 or price != price.quantize(Decimal(".0001")):
+            return
+        client_id = str(uuid.uuid5(uuid.NAMESPACE_URL, "kalshi:btc-anytime:primary:" + ticker))
+        reason = ""
+        cash = 0
+        try:
+            cash = self.read_balance()
+            if next(self.api.pages("/portfolio/positions", "market_positions", ticker=ticker,
+                                   count_filter="position"), None) is not None:
+                reason = "An existing Kalshi position uses this market."
+            elif next(self.api.pages("/portfolio/orders", "orders", ticker=ticker, status="resting"), None) is not None:
+                reason = "A resting Kalshi order uses this market."
+        except READ_ERRORS as exc:
+            reason = issue(exc)
+        with db(True) as c:
+            now = time.time()
+            row = c.execute("""SELECT a.enabled FROM anytime_accounts a WHERE a.id=? AND NOT EXISTS
+                               (SELECT 1 FROM anytime_accounts b WHERE b.rule=a.rule AND b.session>a.session)""",
+                            (account,)).fetchone()
+            if row is None or not row["enabled"]:
+                reason = "Entries paused or paper session changed."
+            if now >= close or not 0 <= now - sampled <= FRESH_SECONDS:
+                reason = "Signal expired before submission."
+            budget = min(self.per_order, self.per_day - day_used(c, now), cash)
+            count = min(order["n"], max(0, budget) // micros(price))
+            if not count and not reason:
+                reason = "Insufficient live balance or remaining order/daily budget."
+            # Commit before sending. Only the winning worker may transmit this ticker,
+            # even if the response is lost or the process dies immediately afterward.
+            inserted = c.execute("""INSERT OR IGNORE INTO live_orders
+                (ticker,client_id,opened,side,price,requested,reserved,state,details)
+                VALUES(?,?,?,?,?,?,?,?,?)""",
+                (ticker, client_id, now, order["side"], str(price), count if not reason else 0,
+                 count * micros(price) if not reason else 0, "skipped" if reason else "unconfirmed", reason))
+            if reason or inserted.rowcount != 1:
+                return
+        # SQLite can block on commit. Recheck freshness immediately before transmission.
+        if time.time() >= min(close, sampled + FRESH_SECONDS):
+            with db(True) as c:
+                c.execute("""UPDATE live_orders SET state='skipped',reserved=0,requested=0,
+                             details='Signal expired before submission.' WHERE ticker=? AND state='unconfirmed'""", (ticker,))
+            return
+        body = order_body(ticker, order["side"], price, count, client_id)
+        state, detail, exchange_id = "unconfirmed", "Checking exchange order history.", None
+        try:
+            reply = self.api.call("POST", "/portfolio/events/orders", body=body)
+            exchange_id = reply["order_id"]
+            if not isinstance(exchange_id, str) or not exchange_id or reply.get("client_order_id", client_id) != client_id:
+                exchange_id = None
+                raise ValueError("Invalid order acknowledgement")
+            state, detail = "confirming", "Accepted. Checking actual fills."
+        except READ_ERRORS as exc:
+            detail = issue(exc)
+            if isinstance(exc, APIError) and exc.status in (400, 401, 403, 404, 410, 422):
+                state = "rejected"
+        with db(True) as c:
+            c.execute("""UPDATE live_orders SET state=?,details=?,exchange_id=?,
+                         reserved=CASE WHEN ?='rejected' THEN 0 ELSE reserved END
+                         WHERE ticker=? AND state='unconfirmed'""", (state, detail, exchange_id, state, ticker))
+
+    def reconcile(self, db, row):
+        if row["exchange_id"]:
+            path = "/portfolio/orders/" + quote(row["exchange_id"], safe="")
+            order = self.api.call("GET", path)["order"]
+        else:
+            orders = self.api.pages("/portfolio/orders", "orders", ticker=row["ticker"])
+            order = next((o for o in orders if o["client_order_id"] == row["client_id"]), None)
+            if order is None:
+                return
+        if order["client_order_id"] != row["client_id"] or order["ticker"] != row["ticker"]:
+            raise ValueError("Order identity mismatch")
+        if row["exchange_id"] and row["exchange_id"] != order["order_id"]:
+            raise ValueError("Exchange order mismatch")
+        if order["status"] not in ("executed", "canceled"):
+            return
+        expected = number(order["fill_count_fp"])
+        if expected > row["requested"]:
+            raise ValueError("Unexpected filled quantity")
+        n = principal = fees = Decimal(0)
+        seen = set()
+        if expected:
+            for f in self.api.pages("/portfolio/fills", "fills", order_id=order["order_id"]):
+                if f["order_id"] != order["order_id"] or f["ticker"] != row["ticker"] or f["outcome_side"].upper() != row["side"]:
+                    raise ValueError("Fill identity mismatch")
+                if f["fill_id"] in seen:
+                    continue
+                seen.add(f["fill_id"])
+                units = number(f["count_fp"])
+                price = number(f[row["side"].lower() + "_price_dollars"])
+                if price > number(row["price"]):
+                    raise ValueError("Fill price above limit")
+                n += units
+                principal += units * price
+                fees += number(f["fee_cost"])
+        if n != expected:
+            return  # Fill records may lag the order response.
+        state = "filled" if n == row["requested"] else "partial" if n else "unfilled"
+        with db(True) as c:
+            c.execute("""UPDATE live_orders SET state=?,details='',exchange_id=?,filled=?,principal=?,fees=?
+                         WHERE ticker=? AND state IN ('unconfirmed','confirming')""",
+                      (state, order["order_id"], str(n), micros(principal), micros(fees), row["ticker"]))
+
+    def poll(self, db):
+        if self.api is None:
+            return
+        now = time.time()
+        if now >= self.next_check:
+            self.next_check = now + 60
+            try:
+                self.read_balance()
+            except READ_ERRORS as exc:
+                self.connection = issue(exc)
+        with db() as c:
+            rows = c.execute("""SELECT * FROM live_orders WHERE state IN ('unconfirmed','confirming')
+                                AND checked<=? ORDER BY checked, opened DESC LIMIT 3""", (now - 20,)).fetchall()
+        for row in rows:
+            detail = ""
+            try:
+                self.reconcile(db, row)
+            except READ_ERRORS as exc:
+                detail = issue(exc)
+            with db(True) as c:
+                c.execute("""UPDATE live_orders SET checked=?,details=CASE WHEN ?='' THEN details ELSE ? END
+                             WHERE ticker=? AND state IN ('unconfirmed','confirming')""",
+                          (now, detail, detail, row["ticker"]))
+
+    def snapshot(self, c):
+        rows = c.execute("""SELECT ticker, side, opened, state, details, price, requested, filled,
+                                   principal, fees, exchange_id, client_id FROM live_orders ORDER BY opened DESC LIMIT 50""")
+        return dict(mode=self.mode, connection=self.connection, balance=self.balance, balance_at=self.balance_at,
+                    per_order=self.per_order, per_day=self.per_day, used=day_used(c, time.time()),
+                    orders=[dict(r) for r in rows])
+
+
+execution = Execution()

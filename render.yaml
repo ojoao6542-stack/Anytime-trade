@@ -3,7 +3,7 @@ services:
     name: kalshi-btc-anytime-paper
     runtime: python
     plan: starter
-    buildCommand: python -m compileall -q app.py engine.py strategy.py forecast_test.py
+    buildCommand: python -m pip install -r requirements.txt
     startCommand: python app.py
     healthCheckPath: /health
     disk:
@@ -13,6 +13,8 @@ services:
     envVars:
       - key: ANYTIME_DB_PATH
         value: /var/data/anytime.sqlite3
+      - key: KALSHI_MODE
+        value: paper
       - key: DASHBOARD_PASSWORD
         generateValue: true
       - key: DAILY_LOSS_LIMIT

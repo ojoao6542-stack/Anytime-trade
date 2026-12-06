@@ -1,4 +1,5 @@
 import confidence
+import live
 from strategy import required_edge
 from decimal import Decimal, ROUND_CEILING
 import base64
@@ -76,6 +77,7 @@ def init():
             snap TEXT, actual TEXT, result TEXT, settled REAL, pnl REAL, epoch INTEGER,
             UNIQUE(account,ticker))""")
         c.execute("CREATE TABLE IF NOT EXISTS chart_cache(id INTEGER PRIMARY KEY, end INTEGER, forecast TEXT)")
+        live.init(c)
         confidence.init(c)
         forecast_test.init(c)
         if account(c) is None:
@@ -232,8 +234,11 @@ def sized_order(prob, quotes, target, available, allowed):
 def record(aid, m, close, spot, now, chart):
     with db(True) as c:
         current = account(c)
-        if aid == current["id"] and current["enabled"]:
-            record_account(c, current, m, close, spot, now, chart)
+        if aid != current["id"] or not current["enabled"]:
+            return
+        signal = record_account(c, current, m, close, spot, now, chart)
+    if signal:
+        live.execution.on_signal(db, aid, m["ticker"], close, now, signal)
 
 
 def record_account(c, a, m, close, spot, now, chart):
@@ -318,6 +323,7 @@ def record_account(c, a, m, close, spot, now, chart):
     if actual:
         c.execute("UPDATE anytime_accounts SET cash=cash-? WHERE id=?", (actual["paid"],aid))
     note(c, aid, reason)
+    return actual
 
 
 def learn(c, aid, model, snap, yes):
@@ -366,6 +372,7 @@ def settle(aid, oid, result, value, now):
 
 
 def cycle():
+    live.execution.poll(db)
     now = time.time()
     with db(True) as c:
         a = account(c)
