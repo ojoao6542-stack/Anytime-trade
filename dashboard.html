@@ -15,7 +15,7 @@
 <section id="live-panel" hidden><h2 id="live-heading">Kalshi orders</h2>
 <p id="live-connection"></p><p id="live-budget"></p><p id="live-controls"></p>
 <details id="order-history"><summary>Recent Kalshi orders</summary>
-<div class="scroll"><table><thead><tr><th>Time (local)</th><th>Market</th><th>Side</th><th>Limit</th><th>Filled / sent</th><th>Contract cost</th><th>Fees</th><th>Status</th><th>Order reference</th></tr></thead><tbody id="live-orders"></tbody></table></div>
+<div class="scroll"><table><thead><tr><th>Time (local)</th><th>Market</th><th>Attempt</th><th>Side</th><th>Signal ask</th><th>Buy limit</th><th>Filled / sent</th><th>Contract cost</th><th>Fees</th><th>Status</th><th>Order reference</th></tr></thead><tbody id="live-orders"></tbody></table></div>
 <p id="live-empty"></p></details></section>
 <section><h2>Paper account</h2><div class="cards" id="cards"></div><small>Simulated strategy entries and results.</small></section>
 <section><div class="chartrow"><h2>Bitcoin price</h2><span class="range" aria-label="Chart time range"><button id="hour" aria-pressed="false">1h</button> <button id="three" aria-pressed="true">3h</button></span></div>
@@ -125,11 +125,11 @@ function showExecution(x, enabled){
     (x.balance_at?" · Last available balance "+cash(x.balance)+" at "+new Date(x.balance_at*1000).toLocaleTimeString():"");
   el("live-budget").textContent=x.mode==="live"?"Max per order "+cash(x.per_order)+" · UTC daily spend cap "+cash(x.per_day)+
     " · Used or reserved today "+cash(x.used)+". Caps cover contract cost. Kalshi fees are additional.":"";
-  el("live-controls").textContent=x.mode==="live"?(enabled?"New qualifying signals can place real orders.":"Real-money entries paused.") :
+  el("live-controls").textContent=x.mode==="live"?(enabled?"Up to "+x.max_attempts+" attempts per market. Price flexibility: "+x.flex_cents+"¢ above the first signal ask, subject to the current forecast.":"Real-money entries paused.") :
     x.mode==="check"?"Balance checks and order-history reads only.":"";
   el("live-empty").textContent=x.orders.length?"":"No real-money orders recorded.";
-  rows("live-orders",x.orders.map(o=>[new Date(o.opened*1000).toLocaleString(),o.ticker,o.side,
-    (Number(o.price)*100).toFixed(2)+"¢",(o.filled==null?"—":Number(o.filled))+" / "+o.requested,
+  rows("live-orders",x.orders.map(o=>[new Date(o.opened*1000).toLocaleString(),o.ticker,o.attempt,o.side,
+    (Number(o.signal_price)*100).toFixed(2)+"¢",(Number(o.price)*100).toFixed(2)+"¢",(o.filled==null?"—":Number(o.filled))+" / "+o.requested,
     cash(o.principal),cash(o.fees),o.state+(o.details?" · "+o.details:""),o.exchange_id||o.client_id]));
 }
 function paint(s){state=s;showExecution(s.execution,s.enabled);showConfidence(s.entry_confidence);graphs(s);el("connection").textContent=(s.age===null?"Worker starting":s.age>50?"Worker heartbeat overdue":"Worker online")+" · "+(s.enabled?"Trading enabled":"Paused");

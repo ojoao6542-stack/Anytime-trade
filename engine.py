@@ -231,14 +231,15 @@ def sized_order(prob, quotes, target, available, allowed):
     return max(choices,key=lambda o:o["confidence"]-o["price"],default=None)
 
 
-def record(aid, m, close, spot, now, chart):
+def record(aid, m, close, spot, now, chart, *, quote_requested=None):
     with db(True) as c:
         current = account(c)
         if aid != current["id"] or not current["enabled"]:
             return
         signal = record_account(c, current, m, close, spot, now, chart)
     if signal:
-        live.execution.on_signal(db, aid, m["ticker"], close, now, signal)
+        sampled = now if quote_requested is None else quote_requested
+        live.execution.on_signal(db, aid, m["ticker"], close, sampled, signal)
 
 
 def record_account(c, a, m, close, spot, now, chart):
@@ -257,13 +258,19 @@ def record_account(c, a, m, close, spot, now, chart):
             base, features = pred
             model_yes = probability(base, json.loads(a["model"])["active"], features)
             forecast_test.capture(c, aid, m["ticker"], now, q, model_yes, blend=True)
-    existing = c.execute("""SELECT actual IS NOT NULL OR result IS NOT NULL OR
+    existing = c.execute("""SELECT actual, result, actual IS NOT NULL OR result IS NOT NULL OR
                             json_extract(snap,'$.strategy') IS NOT 'chart' AS locked
                             FROM observations WHERE account=? AND ticker=?""",
                          (aid,m["ticker"])).fetchone()
     locked = existing is not None and existing["locked"]
+    prior_paper = None
     if locked:
-        return
+        if live.execution.mode != "live" or not existing["actual"] or existing["result"] is not None:
+            return
+        prior_paper = json.loads(existing["actual"])
+        attempt = live.next_attempt(c, m["ticker"], aid, prior_paper["side"], now)
+        if attempt is None or attempt == 1:
+            return
     model = json.loads(a["model"])
     q = quotes(m)
     strike = float(m["floor_strike"])
@@ -288,12 +295,18 @@ def record_account(c, a, m, close, spot, now, chart):
         base, x = forecast
         snap.update(base=base, x=x)
         count, reserved = open_risk(c, aid)
-        available = min(50, a["cash"], DAILY + daily(c,aid,now) - reserved)
+        # The same paper position already occupies a slot and has its risk reserved.
+        existing_cost = prior_paper["paid"] if prior_paper else 0
+        if prior_paper:
+            count -= 1
+        available = min(50, a["cash"] + existing_cost, DAILY + daily(c,aid,now) - reserved + existing_cost)
         allowed = (side,) if side else ()
         for label, weights in (("active", model["active"]), ("rival", model["frozen"])):
             prob = probability(base, weights, x)
             snap[label] = prob
             snap[label+"_order"] = sized_order(prob,q,20,available,allowed) if count < MAX_POSITIONS else None
+        if prior_paper and side != prior_paper["side"]:
+            return
         if not allowed:
             reason = "Waiting for the chart direction to agree with the target"
         elif count >= MAX_POSITIONS or available < 20:
@@ -306,13 +319,17 @@ def record_account(c, a, m, close, spot, now, chart):
     snap["reason"] = reason
     if actual:
         actual["entry_rule"] = a["rule"]
-    if actual:
         actual = confidence.screen(c, aid, m["ticker"], close, actual, actual["price"] + required_edge(actual["price"]))
         if actual is None:
             reason = "Skipped after entry confidence adjustment"
             snap["reason"] = reason
-        else:
+        elif not prior_paper:
             confidence.filled(c, aid, m["ticker"], actual)
+    if prior_paper:
+        # A fresh live retry must never book or train on a second paper trade.
+        if actual:
+            actual["live_attempt"] = attempt
+        return actual
     encoded = json.dumps(actual) if actual else None
     c.execute("""INSERT INTO observations(account,ticker,opened,close,snap,actual,epoch)
                  VALUES(?,?,?,?,?,?,?)
@@ -422,13 +439,14 @@ def cycle():
         chart = load_chart(now)
     except (OSError, ValueError, KeyError):
         chart = None
-    markets = market_feed(time.time())
+    quote_requested = time.time()
+    markets = market_feed(quote_requested)
     if markets:
         for close,m in markets:
             m = complete_quotes(m)
             sampled = time.time()
             fresh_spot = spot if spot is not None and -5 <= sampled - tick_time <= 45 else None
-            record(aid, m, close, fresh_spot, sampled, chart)
+            record(aid, m, close, fresh_spot, sampled, chart, quote_requested=quote_requested)
     else:
         with db(True) as c:
             note(c,aid,"Waiting for an open BTC market")
