@@ -2,6 +2,7 @@
 import base64
 import json
 import os
+import re
 import time
 import uuid
 from decimal import Decimal, InvalidOperation
@@ -68,11 +69,34 @@ class Kalshi:
         key_id = os.getenv("KALSHI_API_KEY_ID", "").strip()
         if not key_id:
             raise ValueError("Set KALSHI_API_KEY_ID to your production API key ID.")
-        path = os.getenv("KALSHI_PRIVATE_KEY_PATH", "/etc/secrets/kalshi.key")
+        path = os.getenv("KALSHI_PRIVATE_KEY_PATH", "/etc/secrets/kalshi.key").strip()
+        if not path or "PRIVATE KEY" in path or "\n" in path:
+            raise ValueError("Enter the secret file path in KALSHI_PRIVATE_KEY_PATH, for example /etc/secrets/kalshi.key.")
         try:
-            key = serialization.load_pem_private_key(Path(path).read_bytes(), password=None)
-        except (OSError, ValueError, TypeError):
-            raise ValueError("Cannot load the private key. Check KALSHI_PRIVATE_KEY_PATH and the complete PEM file.") from None
+            raw = Path(path).read_bytes().strip()
+        except FileNotFoundError:
+            raise ValueError("Secret file missing. Match the filename under this service’s Secret Files to KALSHI_PRIVATE_KEY_PATH, then redeploy.") from None
+        except IsADirectoryError:
+            raise ValueError("The private key path points to a folder. Include the filename at the end of the path.") from None
+        except OSError:
+            raise ValueError("The service cannot read the configured secret file. Check the path and file access.") from None
+        if not raw:
+            raise ValueError("Secret file is empty. Paste the downloaded private key into the secret file and redeploy.")
+        raw = raw.replace(b"\\r\\n", b"\n").replace(b"\\n", b"\n").replace(b"\r\n", b"\n")
+        blocks = list(re.finditer(rb"-----BEGIN ((?:[A-Z0-9]+ )*PRIVATE KEY)-----", raw))
+        if len(blocks) != 1:
+            raise ValueError("Secret file found. Its contents must contain exactly one BEGIN PRIVATE KEY or BEGIN RSA PRIVATE KEY block.")
+        marker = blocks[0]
+        end = b"-----END " + marker[1] + b"-----"
+        stop = raw.find(end, marker.end())
+        if stop < 0:
+            raise ValueError("Secret file found. The matching END line is missing. Copy the complete private key.")
+        try:
+            key = serialization.load_pem_private_key(raw[marker.start():stop + len(end)], password=None)
+        except TypeError:
+            raise ValueError("The private key is password-protected. This bot requires an unencrypted Kalshi private key.") from None
+        except ValueError:
+            raise ValueError("Secret file found, but the PEM data could not be decoded. Copy the original downloaded key again, including every line.") from None
         if not isinstance(key, (rsa.RSAPrivateKey, ed25519.Ed25519PrivateKey)):
             raise ValueError("The Kalshi private key must use RSA or Ed25519.")
         return cls(key_id, key)
