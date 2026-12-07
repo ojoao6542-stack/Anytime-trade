@@ -17,7 +17,7 @@ from urllib.error import HTTPError
 from urllib.parse import urlencode, quote, urlsplit
 from urllib.request import Request, urlopen
 
-from strategy import BLOCK, MIN_TRAIN, assess, chart_forecast, chart_side, chart_signal, cost, entry, gains, probability, update
+from strategy import BLOCK, MIN_TRAIN, assess, chart_forecast, chart_side, chart_signal, cost, entry, gains, minimum_forecast, probability, update
 
 ENTRY_RULE = "All 15 minutes, any contract price"
 
@@ -317,7 +317,8 @@ def record_account(c, a, m, close, spot, now, chart):
     snap["reason"] = reason
     if actual:
         actual["entry_rule"] = a["rule"]
-        actual = confidence.screen(c, aid, m["ticker"], close, actual, actual["price"])
+        threshold = float(minimum_forecast(actual["price"]))
+        actual = confidence.screen(c, aid, m["ticker"], close, actual, threshold)
         if actual is None:
             reason = "Skipped after entry confidence adjustment"
             snap["reason"] = reason

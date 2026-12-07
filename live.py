@@ -12,6 +12,7 @@ from urllib.error import HTTPError
 from urllib.parse import quote, urlencode
 from urllib.request import HTTPRedirectHandler, Request, build_opener
 
+from strategy import minimum_forecast
 
 API_ROOT = "https://external-api.kalshi.com"
 API_PATH = "/trade-api/v2"
@@ -274,7 +275,7 @@ def buy_limit(ask, confidence, flex_cents, affordable, cash=None):
     ceiling = min(ask + Decimal(flex_cents) / 100, affordable)
 
     def qualifies(price):
-        return round(confidence - price, 12) >= 0 and (cash is None or cash_contracts(cash, price) >= 1)
+        return round(confidence, 12) >= minimum_forecast(price) and (cash is None or cash_contracts(cash, price) >= 1)
 
     if ask > ceiling or not qualifies(ask):
         return None
@@ -421,7 +422,8 @@ class Execution:
                 else:
                     price = buy_limit(book_ask, confidence, self.flex_cents, Decimal(budget) / MICROS, cash)
                     if price is None:
-                        quote_issue = f"Live ask ${book_ask} exceeds the adjusted forecast of {confidence:.2%}."
+                        quote_issue = (f"The ${book_ask} live ask requires a {minimum_forecast(book_ask):.2%} forecast. "
+                                       f"Adjusted forecast {confidence:.2%}.")
                     else:
                         count = min(order["n"], depth, budget // micros(price), cash_contracts(cash, price))
             state = "unconfirmed"
