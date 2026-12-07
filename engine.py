@@ -388,7 +388,15 @@ def settle(aid, oid, result, value, now):
 
 
 def cycle():
-    live.execution.poll(db)
+    live.execution.poll(db, refresh_balance=False)
+    try:
+        scan_markets()
+    finally:
+        # A live entry already read the balance, so its scan needs no dashboard read.
+        live.execution.refresh_display_balance()
+
+
+def scan_markets():
     now = time.time()
     with db(True) as c:
         a = account(c)

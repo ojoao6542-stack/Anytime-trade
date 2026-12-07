@@ -131,7 +131,7 @@ function showExecution(x, enabled){
   el("live-empty").textContent=x.orders.length?"":"No real-money orders recorded.";
   rows("live-orders",x.orders.map(o=>[new Date(o.opened*1000).toLocaleString(),o.ticker,o.attempt,o.side,
     (Number(o.signal_price)*100).toFixed(2)+"¢",o.requested?(Number(o.price)*100).toFixed(2)+"¢":"—",(o.filled==null?"—":Number(o.filled))+" / "+o.requested,
-    cash(o.principal),cash(o.fees),(o.state==="quote_missed"?"Quote missed":o.state)+(o.details?" · "+o.details:""),o.exchange_id||o.client_id]));
+    cash(o.principal),cash(o.fees),(o.state==="quote_missed"?"Quote missed":o.state==="rate_limited"?"Rate limited":o.state)+(o.details?" · "+o.details:""),o.exchange_id||o.client_id]));
 }
 function paint(s){state=s;showExecution(s.execution,s.enabled);showConfidence(s.entry_confidence);graphs(s);el("connection").textContent=(s.age===null?"Worker starting":s.age>50?"Worker heartbeat overdue":"Worker online")+" · "+(s.enabled?"Trading enabled":"Paused");
 el("cards").replaceChildren(...[["Available paper cash",usd(s.cash)],["Realized P/L",usd(s.all.net)],["Win rate",pct(s.all.rate)],["Settled trades",s.all.count]].map(([k,v])=>{let d=document.createElement("div");d.className="card";let l=document.createElement("small"),b=document.createElement("strong");l.textContent=k;b.textContent=v;d.append(l,b);return d}));

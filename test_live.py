@@ -303,6 +303,52 @@ class LiveOrdersTest(unittest.TestCase):
         self.assertEqual(len(self.api.posts), 2)
         self.assertEqual((self.api.posts[-1]["count"], self.api.posts[-1]["price"]), ("1.00", "0.6700"))
 
+    def test_balance_429_backs_off_then_uses_fresh_balance_and_ask(self):
+        clock = self.retry_market()
+        real_call = self.api.call
+        reads = []
+
+        def sometimes_limited(method, path, **kwargs):
+            if path == "/portfolio/balance":
+                reads.append(time.time())
+                if len(reads) <= 2:
+                    raise live.APIError(429, path)
+            return real_call(method, path, **kwargs)
+
+        self.enterContext(patch.object(self.api, "call", side_effect=sometimes_limited))
+        engine.cycle()
+        self.assertEqual(len(reads), 1)
+        self.assertEqual(self.orders()[self.market["ticker"]]["state"], "rate_limited")
+        self.assertFalse(self.api.posts)
+        self.assertEqual(app.snapshot()["execution"]["used"], 0)
+        engine.init()
+        clock.return_value += 9
+        engine.cycle()
+        self.assertEqual(len(reads), 1)
+        clock.return_value += 1
+        engine.cycle()
+        self.assertEqual(len(reads), 2)
+        clock.return_value += 19
+        engine.cycle()
+        self.assertEqual(len(reads), 2)
+        self.assertFalse(self.api.posts)
+        self.api.balance = ".41"
+        self.api.set_asks(self.market["ticker"], ".60", ".41")
+        clock.return_value += 1
+        engine.cycle()
+        engine.cycle()
+        self.assertEqual(len(reads), 3)
+        self.assertEqual([(p["price"], p["count"]) for p in self.api.posts], [("0.5900", "1.00")])
+
+    def test_submit_429_requires_confirmation(self):
+        clock = self.retry_market()
+        self.api.submit_error = live.APIError(429, "/portfolio/events/orders")
+        engine.cycle()
+        clock.return_value += 30
+        engine.cycle()
+        self.assertEqual(self.orders()[self.market["ticker"]]["state"], "unconfirmed")
+        self.assertEqual(len(self.api.posts), 1)
+
     def test_legacy_orders_keep_identity_reservations_and_do_not_replay(self):
         with engine.db(True) as c:
             c.execute("DROP TABLE live_orders")

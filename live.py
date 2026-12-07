@@ -215,9 +215,11 @@ def next_attempt(c, ticker, account, side, sampled):
                         WHERE ticker=? ORDER BY attempt DESC LIMIT 1""", (ticker,)).fetchone()
     if last is None:
         return 1
-    if (last["state"] in ("unfilled", "quote_missed") and last["account_id"] == account and last["side"] == side
-            and last["attempt"] < MAX_ATTEMPTS and sampled >= last["opened"] + RETRY_INTERVAL):
-        return last["attempt"] + 1
+    if (last["state"] in ("unfilled", "quote_missed", "rate_limited") and last["account_id"] == account and last["side"] == side
+            and last["attempt"] < MAX_ATTEMPTS):
+        delay = RETRY_INTERVAL * 2 ** (last["attempt"] - 1) if last["state"] == "rate_limited" else RETRY_INTERVAL
+        if sampled >= last["opened"] + delay:
+            return last["attempt"] + 1
     return None
 
 
@@ -290,6 +292,7 @@ class Execution:
         return cls(mode, api, per_order, per_day, flex)
 
     def read_balance(self):
+        self.next_check = time.time() + 60
         data = self.api.call("GET", "/portfolio/balance", query={"subaccount": 0})
         cash = micros(data["balance_dollars"]) if "balance_dollars" in data else micros(number(data["balance"]) / 100)
         self.balance = cash
@@ -316,6 +319,7 @@ class Execution:
         client_id = str(uuid.uuid5(uuid.NAMESPACE_URL, identity))
         reason = ""
         cash = 0
+        limited = None
         try:
             cash = self.read_balance()
             if next(self.api.pages("/portfolio/positions", "market_positions", ticker=ticker,
@@ -324,11 +328,14 @@ class Execution:
             elif next(self.api.pages("/portfolio/orders", "orders", ticker=ticker, status="resting"), None) is not None:
                 reason = "A resting Kalshi order uses this market."
         except READ_ERRORS as exc:
-            reason = issue(exc)
+            if isinstance(exc, APIError) and exc.status == 429:
+                limited = issue(exc)
+            else:
+                reason = issue(exc)
         book_ask = None
         depth = 0
         quote_issue = ""
-        if not reason:
+        if not reason and not limited:
             try:
                 path = "/markets/" + quote(ticker, safe="") + "/orderbook"
                 book = orderbook_quotes(self.api.call("GET", path, query={"depth": 1}))
@@ -339,7 +346,10 @@ class Execution:
                 elif depth < 1:
                     quote_issue = "Less than one contract available at the live ask."
             except READ_ERRORS as exc:
-                quote_issue = "Live order book unavailable. " + issue(exc)
+                if isinstance(exc, APIError) and exc.status == 429:
+                    limited = issue(exc)
+                else:
+                    quote_issue = "Live order book unavailable. " + issue(exc)
         with db(True) as c:
             if attempt != next_attempt(c, ticker, account, order["side"], sampled):
                 return
@@ -354,7 +364,7 @@ class Execution:
             budget = min(self.per_order, self.per_day - day_used(c, now), cash, order["n"] * micros(signal_ask))
             count = 0
             price = None
-            if not reason and not quote_issue:
+            if not reason and not quote_issue and not limited:
                 if budget < micros(book_ask):
                     reason = "Insufficient live balance or remaining order/daily budget."
                 else:
@@ -366,6 +376,13 @@ class Execution:
             state = "unconfirmed"
             if reason:
                 state = "skipped"
+            elif limited:
+                state = "rate_limited"
+                reason = limited + ". No order sent."
+                if attempt < MAX_ATTEMPTS:
+                    reason += " Will recheck if the trade still qualifies."
+                else:
+                    reason += " Market attempt limit reached."
             elif quote_issue:
                 state = "quote_missed"
             # Commit before sending. Only the winning worker may transmit this attempt,
@@ -443,16 +460,19 @@ class Execution:
                          WHERE client_id=? AND state IN ('unconfirmed','confirming')""",
                       (state, order["order_id"], str(n), micros(principal), micros(fees), row["client_id"]))
 
-    def poll(self, db):
-        if self.api is None:
-            return
-        now = time.time()
-        if now >= self.next_check:
-            self.next_check = now + 60
+    def refresh_display_balance(self):
+        if self.api is not None and time.time() >= self.next_check:
             try:
                 self.read_balance()
             except READ_ERRORS as exc:
                 self.connection = issue(exc)
+
+    def poll(self, db, *, refresh_balance=True):
+        if self.api is None:
+            return
+        if refresh_balance:
+            self.refresh_display_balance()
+        now = time.time()
         with db() as c:
             rows = c.execute("""SELECT * FROM live_orders WHERE state IN ('unconfirmed','confirming')
                                 AND checked<=? ORDER BY checked, opened DESC LIMIT 3""", (now - 20,)).fetchall()
