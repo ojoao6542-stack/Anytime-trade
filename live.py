@@ -12,7 +12,6 @@ from urllib.error import HTTPError
 from urllib.parse import quote, urlencode
 from urllib.request import HTTPRedirectHandler, Request, build_opener
 
-from strategy import required_edge
 
 API_ROOT = "https://external-api.kalshi.com"
 API_PATH = "/trade-api/v2"
@@ -241,7 +240,7 @@ def buy_limit(ask, confidence, flex_cents, affordable):
     ceiling = min(ask + Decimal(flex_cents) / 100, affordable)
 
     def qualifies(price):
-        return round(confidence - price - number(required_edge(float(price))), 12) >= 0
+        return round(confidence - price, 12) >= 0
 
     if ask > ceiling or not qualifies(ask):
         return None
@@ -370,7 +369,7 @@ class Execution:
                 else:
                     price = buy_limit(book_ask, confidence, self.flex_cents, Decimal(budget) / MICROS)
                     if price is None:
-                        quote_issue = f"Live ask ${book_ask} no longer meets the required forecast edge."
+                        quote_issue = f"Live ask ${book_ask} exceeds the adjusted forecast of {confidence:.2%}."
                     else:
                         count = min(order["n"], depth, budget // micros(price))
             state = "unconfirmed"

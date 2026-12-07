@@ -372,14 +372,14 @@ class LiveOrdersTest(unittest.TestCase):
     def test_flexible_limit_respects_edge_budget_and_fractional_prices(self):
         def limit(ask, chance, flex=2, affordable="1"):
             return live.buy_limit(Decimal(ask), Decimal(chance), flex, Decimal(affordable))
-        self.assertEqual(limit(".33",".46"), Decimal(".34"))
-        self.assertEqual(limit(".33",".45"), Decimal(".33"))
-        self.assertIsNone(limit(".33",".449"))
-        self.assertEqual(limit(".332",".452"), Decimal(".332"))
+        self.assertEqual(limit(".33",".34"), Decimal(".34"))
+        self.assertEqual(limit(".33",".33"), Decimal(".33"))
+        self.assertIsNone(limit(".33",".3299"))
+        self.assertEqual(limit(".332",".332"), Decimal(".332"))
         self.assertEqual(limit(".36",".60"), Decimal(".38"))
         self.assertEqual(limit(".362",".60",0), Decimal(".362"))
         self.assertEqual(limit(".36",".60",2,".37"), Decimal(".37"))
-        self.assertEqual(limit(".90",".955"), Decimal(".91"))
+        self.assertEqual(limit(".90",".915"), Decimal(".91"))
 
     def test_fresh_yes_ask_and_depth_before_submit(self):
         ticker = "KXBTC15M-A"
@@ -418,11 +418,21 @@ class LiveOrdersTest(unittest.TestCase):
         engine.cycle()
         self.assertEqual(self.api.posts[0]["price"], "0.6100")
 
+    def test_75_cent_ask_with_75_percent_forecast_from_scan_to_live(self):
+        self.retry_market()
+        self.market.update(no_ask_dollars=".75", yes_ask_dollars=".26")
+        self.api.set_asks(self.market["ticker"], ".26", ".75")
+        with patch.object(engine, "chart_signal", return_value=(.25, [1,0,0,0,0])):
+            engine.cycle()
+        self.assertEqual(len(self.api.posts), 1)
+        self.assertEqual(self.orders()[self.market["ticker"]]["price"], "0.75")
+        self.assertEqual(self.api.posts[0]["side"], "ask")
+
     def test_live_quote_loses_edge_after_signal(self):
-        self.api.set_asks("KXBTC15M-A", ".41", ".60")
+        self.api.set_asks("KXBTC15M-A", ".53", ".48")
         self.signal()
         self.assertFalse(self.api.posts)
-        self.assertIn("edge", self.orders()["KXBTC15M-A"]["details"])
+        self.assertIn("52.00%", self.orders()["KXBTC15M-A"]["details"])
 
 
 class SigningTest(unittest.TestCase):

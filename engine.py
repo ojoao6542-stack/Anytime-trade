@@ -1,6 +1,5 @@
 import confidence
 import live
-from strategy import required_edge
 from decimal import Decimal, ROUND_CEILING
 import base64
 import forecast_test
@@ -318,7 +317,7 @@ def record_account(c, a, m, close, spot, now, chart):
     snap["reason"] = reason
     if actual:
         actual["entry_rule"] = a["rule"]
-        actual = confidence.screen(c, aid, m["ticker"], close, actual, actual["price"] + required_edge(actual["price"]))
+        actual = confidence.screen(c, aid, m["ticker"], close, actual, actual["price"])
         if actual is None:
             reason = "Skipped after entry confidence adjustment"
             snap["reason"] = reason
