@@ -29,6 +29,8 @@ This version can automatically place real-money limit orders on the primary Kals
 
 Enter amounts as positive numbers in dollars and cents without a dollar sign. You choose both limits. They apply to **contract cost before fees**. Kalshi's actual fees appear separately and add to your total cash outlay. The strategy's entry threshold uses the quoted price before fees. Daily spend counts purchases and pending reservations. Wins do not replenish it. The older `DAILY_LOSS_LIMIT` setting applies to the paper strategy and is separate from the live spending caps.
 
+**BTC exchange cash** shows the available primary-account cash on the exchange that handles the BTC series. Before each order, the bot verifies the individual market’s exchange index and checks cash there again. It can reduce the contract count to leave room for estimated fees or skip the entry if one contract is unaffordable. The estimate uses the standard BTC taker fee of 0.07 × price × (1 − price) per contract and rounds available cash down to whole cents. Kalshi determines the final fee. To review or manually move existing cash between exchanges, open [Exchange Indexes](https://kalshi.com/account/exchange-indexes).
+
 For Kalshi credentials, open your production account's **Account & security → API Keys**. The bot uses `read` for its portfolio calls and `write::trade` for orders. A balance check verifies read access to the balance. A key restricted to balance reads cannot trade. Store the private key only in the service's secret file. [Kalshi API keys](https://docs.kalshi.com/getting_started/api_keys) · [Render secret files](https://render.com/docs/configure-environment-variables) · [Render persistent disks](https://render.com/docs/disks)
 
 ## Real orders and fills
