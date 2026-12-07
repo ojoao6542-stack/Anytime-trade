@@ -20,7 +20,7 @@ MICROS = 1_000_000
 FRESH_SECONDS = 12
 MAX_ATTEMPTS = 3
 RETRY_INTERVAL = 10
-DEFAULT_FLEX_CENTS = 2
+DEFAULT_FLEX_CENTS = 0
 
 
 def number(value):
@@ -215,14 +215,28 @@ def next_attempt(c, ticker, account, side, sampled):
                         WHERE ticker=? ORDER BY attempt DESC LIMIT 1""", (ticker,)).fetchone()
     if last is None:
         return 1
-    if (last["state"] == "unfilled" and last["account_id"] == account and last["side"] == side
+    if (last["state"] in ("unfilled", "quote_missed") and last["account_id"] == account and last["side"] == side
             and last["attempt"] < MAX_ATTEMPTS and sampled >= last["opened"] + RETRY_INTERVAL):
         return last["attempt"] + 1
     return None
 
 
-def buy_limit(ask, first_ask, confidence, flex_cents, affordable=Decimal(1)):
-    ceiling = min(min(first_ask, ask) + Decimal(flex_cents) / 100, affordable)
+def orderbook_quotes(data):
+    book = data["orderbook_fp"]
+    quotes = {}
+    for side, bids in (("YES", book["no_dollars"]), ("NO", book["yes_dollars"])):
+        if not bids:
+            raise ValueError("Empty order book")
+        bid, quantity = bids[-1]
+        bid, quantity = number(bid), number(quantity)
+        if not 0 < bid < 1 or bid != bid.quantize(Decimal(".0001")) or quantity <= 0:
+            raise ValueError("Invalid order book level")
+        quotes[side] = (1 - bid, int(quantity))
+    return quotes
+
+
+def buy_limit(ask, confidence, flex_cents, affordable):
+    ceiling = min(ask + Decimal(flex_cents) / 100, affordable)
 
     def qualifies(price):
         return round(confidence - price - number(required_edge(float(price))), 12) >= 0
@@ -288,20 +302,14 @@ class Execution:
             return
         if not ticker.startswith("KXBTC15M-") or order["side"] not in ("YES", "NO"):
             return
-        ask = number(order["price"])
-        if not 0 < ask < 1 or ask != ask.quantize(Decimal(".0001")):
+        signal_ask = number(order["price"])
+        if not 0 < signal_ask < 1 or signal_ask != signal_ask.quantize(Decimal(".0001")):
             return
         attempt = order.get("live_attempt", 1)
         with db() as c:
             if attempt != next_attempt(c, ticker, account, order["side"], sampled):
                 return
-            first = c.execute("SELECT signal_price FROM live_orders WHERE ticker=? AND attempt=1",
-                              (ticker,)).fetchone()
-        first_ask = number(first[0]) if first else ask
         confidence = number(order["confidence"])
-        price = buy_limit(ask, first_ask, confidence, self.flex_cents)
-        if price is None:
-            return
         identity = "kalshi:btc-anytime:primary:" + ticker
         if attempt > 1:
             identity += f":attempt:{attempt}"
@@ -317,6 +325,21 @@ class Execution:
                 reason = "A resting Kalshi order uses this market."
         except READ_ERRORS as exc:
             reason = issue(exc)
+        book_ask = None
+        depth = 0
+        quote_issue = ""
+        if not reason:
+            try:
+                path = "/markets/" + quote(ticker, safe="") + "/orderbook"
+                book = orderbook_quotes(self.api.call("GET", path, query={"depth": 1}))
+                book_ask, depth = book[order["side"]]
+                spread = book["YES"][0] + book["NO"][0] - 1
+                if not 0 <= spread <= Decimal(".10"):
+                    quote_issue = "Live spread outside the strategy range."
+                elif depth < 1:
+                    quote_issue = "Less than one contract available at the live ask."
+            except READ_ERRORS as exc:
+                quote_issue = "Live order book unavailable. " + issue(exc)
         with db(True) as c:
             if attempt != next_attempt(c, ticker, account, order["side"], sampled):
                 return
@@ -328,20 +351,31 @@ class Execution:
                 reason = "Entries paused or paper session changed."
             if now >= close or not 0 <= now - sampled <= FRESH_SECONDS:
                 reason = "Signal expired before submission."
-            budget = min(self.per_order, self.per_day - day_used(c, now), cash, order["n"] * micros(ask))
-            if micros(ask) <= budget < micros(price):
-                price = buy_limit(ask, first_ask, confidence, self.flex_cents, Decimal(budget) / MICROS)
-            count = min(order["n"], max(0, budget) // micros(price))
-            if not count and not reason:
-                reason = "Insufficient live balance or remaining order/daily budget."
+            budget = min(self.per_order, self.per_day - day_used(c, now), cash, order["n"] * micros(signal_ask))
+            count = 0
+            price = None
+            if not reason and not quote_issue:
+                if budget < micros(book_ask):
+                    reason = "Insufficient live balance or remaining order/daily budget."
+                else:
+                    price = buy_limit(book_ask, confidence, self.flex_cents, Decimal(budget) / MICROS)
+                    if price is None:
+                        quote_issue = f"Live ask ${book_ask} no longer meets the required forecast edge."
+                    else:
+                        count = min(order["n"], depth, budget // micros(price))
+            state = "unconfirmed"
+            if reason:
+                state = "skipped"
+            elif quote_issue:
+                state = "quote_missed"
             # Commit before sending. Only the winning worker may transmit this attempt,
             # even if the response is lost or the process dies immediately afterward.
             inserted = c.execute("""INSERT OR IGNORE INTO live_orders
                 (ticker,attempt,account_id,signal_price,client_id,opened,side,price,requested,reserved,state,details)
                 VALUES(?,?,?,?,?,?,?,?,?,?,?,?)""",
-                (ticker, attempt, account, str(ask), client_id, now, order["side"], str(price), count if not reason else 0,
-                 count * micros(price) if not reason else 0, "skipped" if reason else "unconfirmed", reason))
-            if reason or inserted.rowcount != 1:
+                (ticker, attempt, account, str(signal_ask), client_id, now, order["side"], str(price or book_ask or signal_ask),
+                 count, count * micros(price) if count else 0, state, reason or quote_issue))
+            if not count or inserted.rowcount != 1:
                 return
         # SQLite can block on commit. Recheck freshness immediately before transmission.
         if time.time() >= min(close, sampled + FRESH_SECONDS):

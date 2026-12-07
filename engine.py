@@ -198,13 +198,12 @@ def complete_quotes(m):
         return m
     data = get(API + "/markets/" + quote(m["ticker"], safe="") + "/orderbook?depth=1")
     try:
-        book = data["orderbook_fp"]
-        yes_bid, yes_size = book["yes_dollars"][-1]
-        no_bid, no_size = book["no_dollars"][-1]
-        return dict(m, yes_ask_dollars=round(1-float(no_bid), 6),
-                    no_ask_dollars=round(1-float(yes_bid), 6),
-                    no_ask_size_fp=yes_size, yes_bid_size_fp=yes_size, yes_ask_size_fp=no_size)
-    except (IndexError, KeyError, TypeError, ValueError):
+        book = live.orderbook_quotes(data)
+        yes_ask, yes_depth = book["YES"]
+        no_ask, no_depth = book["NO"]
+        return dict(m, yes_ask_dollars=float(yes_ask), no_ask_dollars=float(no_ask),
+                    no_ask_size_fp=no_depth, yes_bid_size_fp=no_depth, yes_ask_size_fp=yes_depth)
+    except (IndexError, KeyError, TypeError, ValueError, ArithmeticError):
         return m
 
 
