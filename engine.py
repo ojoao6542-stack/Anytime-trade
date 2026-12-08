@@ -17,7 +17,7 @@ from urllib.error import HTTPError
 from urllib.parse import urlencode, quote, urlsplit
 from urllib.request import Request, urlopen
 
-from strategy import BLOCK, MIN_TRAIN, assess, chart_forecast, chart_side, chart_signal, cost, entry, gains, probability, update
+from strategy import BLOCK, MIN_TRAIN, assess, chart_forecast, chart_side, chart_signal, cost, entry, gains, minimum_forecast, probability, update
 
 ENTRY_RULE = "All 15 minutes, any contract price"
 
@@ -289,6 +289,17 @@ def record_account(c, a, m, close, spot, now, chart):
     snap = dict(strategy='chart', family=model['family'], source=source, spot=spot,
                 strike=strike, quotes=q, seconds=remaining)
     actual = None
+    if prior_paper:
+        # Keep original paper price and quantity; refresh chart independently of paper entry filters.
+        if not forecast or not q:
+            return None
+        base, x = forecast
+        yes = probability(base, model['active'], x)
+        raw = yes if prior_paper['side'] == 'YES' else 1 - yes
+        policy = c.execute("SELECT active FROM confidence_policy WHERE book=?", (str(aid),)).fetchone()
+        adjusted = confidence.adjusted(raw, policy[0] if policy else 1.)
+        return dict(prior_paper, live_attempt=attempt, confidence=adjusted,
+                    chart_confirmed=side == prior_paper['side'])
     if forecast:
         base, x = forecast
         snap.update(base=base, x=x)
@@ -317,12 +328,14 @@ def record_account(c, a, m, close, spot, now, chart):
     snap["reason"] = reason
     if actual:
         actual["entry_rule"] = a["rule"]
-        actual = confidence.screen(c, aid, m["ticker"], close, actual, actual["price"])
+        threshold = float(minimum_forecast(actual["price"]))
+        actual = confidence.screen(c, aid, m["ticker"], close, actual, threshold)
         if actual is None:
             reason = "Skipped after entry confidence adjustment"
             snap["reason"] = reason
         elif not prior_paper:
             confidence.filled(c, aid, m["ticker"], actual)
+            actual["chart_confirmed"] = True
     if prior_paper:
         # A fresh live retry must never book or train on a second paper trade.
         if actual:

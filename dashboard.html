@@ -14,6 +14,7 @@
 <header><small id="mode">KXBTC15M · Connecting</small><h1>Bitcoin Anytime</h1><p id="connection" role="status">Connecting to the worker…</p><p id="status"></p><small id="market"></small><p><button id="toggle" disabled>Pause entries</button></p><p id="error" role="alert"></p></header>
 <section id="live-panel" hidden><h2 id="live-heading">Kalshi orders</h2>
 <p id="live-connection"></p><p id="live-budget"></p><p id="live-controls"></p>
+<p id="exchange-funding" hidden><a href="https://kalshi.com/account/exchange-indexes" target="_blank" rel="noopener noreferrer">View exchange balances on Kalshi</a></p>
 <details id="order-history"><summary>Recent Kalshi orders</summary>
 <div class="scroll"><table><thead><tr><th>Time (local)</th><th>Market</th><th>Attempt</th><th>Side</th><th>Signal ask</th><th>Buy limit</th><th>Filled / sent</th><th>Contract cost</th><th>Fees</th><th>Status</th><th>Order reference</th></tr></thead><tbody id="live-orders"></tbody></table></div>
 <p id="live-empty"></p></details></section>
@@ -23,7 +24,7 @@
 <p id="chart"></p><small id="moves"></small></section>
 <section><h2>Paper account performance</h2><div class="plotbox"><strong class="chartvalue" id="eqvalue">—</strong><output id="eqlegend">Starting balance</output><svg id="eqplot" role="img" aria-label="Paper account balance by settled trade"></svg></div><small>Starts at $500. Paper P/L excludes fees and slippage.</small><p id="performance-details"></p></section>
 <section><h2>Open paper positions</h2><p id="exposure"></p><div id="positions"></div></section>
-<section><h2>Chart strategy</h2><p id="chartresults"></p><small>Entries are eligible from open until close at any tradable price. The adjusted forecast must cover the chosen side’s price, with zero extra margin.</small></section>
+<section><h2>Chart strategy</h2><p id="chartresults"></p><small>At prices up to 76¢, the adjusted forecast for the chosen side must beat the price by at least 12 percentage points. Above 76¢, it must cover half the remaining distance to 100%. A 37¢ buy needs 49%. A 90¢ buy needs 95%.</small></section>
 <section><h2>Forecast accuracy</h2><p id="forecast-progress"></p><p id="forecast-scores"></p><small>First valid forecast with 4:30–5:00 left. Lower Brier scores indicate better forecasts. Market uses the ask for the model’s favored side.</small><p><a href="/forecasts.csv">Download forecast history</a></p></section>
 <section><h2>Model and risk</h2><p id="learning"></p><p id="cap"></p><small id="review"></small></section>
 <section><small>All 15 minutes · Any contract price</small><p id="rule-results"></p><h2>Daily paper trades</h2><label>Entry date (New Orleans) <select id="trade-day"></select></label><p id="day-profit"></p><div class="scroll"><table><thead><tr><th>#</th><th>Opened</th><th>Side</th><th>Entry</th><th>Forecast</th><th>At risk</th><th>Result</th><th>P/L</th></tr></thead><tbody id="trades"></tbody></table></div><p id="empty"></p><a href="/trades.csv">Download trades, including archived accounts (CSV)</a></section>
@@ -122,11 +123,13 @@ function showExecution(x, enabled){
   const cash=n=>n==null?"—":usd(n/1000000);
   el("live-heading").textContent=x.mode==="live"?"Real-money orders":"Kalshi account";
   el("live-connection").textContent=x.mode==="paper"?"Saved order history":x.connection+
-    (x.balance_at?" · Last available balance "+cash(x.balance)+" at "+new Date(x.balance_at*1000).toLocaleTimeString():"");
+    (x.balance_at && x.balance_index!=null?" · BTC exchange cash (index "+x.balance_index+") "+
+      cash(x.balance)+" at "+new Date(x.balance_at*1000).toLocaleTimeString():"");
+  el("exchange-funding").hidden=x.mode==="paper";
   el("live-budget").textContent=x.mode==="live"?"Max per order "+cash(x.per_order)+" · UTC daily spend cap "+cash(x.per_day)+
     " · Used or reserved today "+cash(x.used)+". Caps cover contract cost. Kalshi fees are additional.":"";
-  const pricing=x.flex_cents?"Buy limit up to "+x.flex_cents+"¢ above Kalshi’s latest ask.":"Buy limit matches Kalshi’s latest ask.";
-  el("live-controls").textContent=x.mode==="live"?(enabled?pricing+" Forecast must cover the buy price. Extra margin: 0 points. Up to "+x.max_attempts+" attempts per market.":"Real-money entries paused.") :
+  const pricing="Live ask must be within "+x.flex_cents+"¢ above original paper entry.";
+  el("live-controls").textContent=x.mode==="live"?(enabled?pricing+" No fixed retry limit; large drops require fresh chart confirmation.":"Real-money entries paused.") :
     x.mode==="check"?"Balance checks and order-history reads only.":"";
   el("live-empty").textContent=x.orders.length?"":"No real-money orders recorded.";
   rows("live-orders",x.orders.map(o=>[new Date(o.opened*1000).toLocaleString(),o.ticker,o.attempt,o.side,
@@ -141,7 +144,7 @@ el("moves").textContent=s.chart?s.chart.changes.map((v,i)=>["15 min","1 hour","3
 el("status").textContent=s.status;el("market").textContent=[s.btc?"BTC spot "+usd(s.btc):null,s.age===null?null:"Heartbeat "+s.age+"s ago"].filter(Boolean).join(" · ");
 el("exposure").textContent=s.open_count+" of "+s.max_positions+" slots used · "+usd(s.reserved)+" at risk";el("positions").replaceChildren(...s.positions.map(r=>{let p=document.createElement("p");p.textContent=r.market+" · "+r.side+" · "+usd(r.risk)+" at risk";return p}));
 el("chartresults").textContent=s.chart_results.count+" settled chart trades · "+usd(s.chart_results.net)+" paper P/L";
-el("rule-results").textContent=s.current_rule.count+" settled under this rule · "+pct(s.current_rule.rate)+" win rate · "+usd(s.current_rule.net)+" paper P/L";
+el("rule-results").textContent=s.current_rule.count+" settled Anytime trades · "+pct(s.current_rule.rate)+" win rate · "+usd(s.current_rule.net)+" paper P/L";
 const test=s.forecast_test;
 el("forecast-progress").textContent=test.watched+"/100 markets watched · "+test.captured+" forecasts captured · "+test.scored+" settled and scored";
 const labels={model_yes:"Anytime",market_yes:"Market",blend_yes:"50/50 blend"};

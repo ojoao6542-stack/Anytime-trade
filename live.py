@@ -12,14 +12,17 @@ from urllib.error import HTTPError
 from urllib.parse import quote, urlencode
 from urllib.request import HTTPRedirectHandler, Request, build_opener
 
+from strategy import minimum_forecast
 
 API_ROOT = "https://external-api.kalshi.com"
 API_PATH = "/trade-api/v2"
 MICROS = 1_000_000
 FRESH_SECONDS = 12
-MAX_ATTEMPTS = 3
+MAX_ATTEMPTS = None
 RETRY_INTERVAL = 10
-DEFAULT_FLEX_CENTS = 0
+DEFAULT_FLEX_CENTS = 10
+# Standard KXBTC15M taker fee estimate, applied only when sizing against cash.
+BTC_TAKER_RATE = Decimal("0.07")
 
 
 def number(value):
@@ -50,9 +53,31 @@ def limit_setting(name):
 
 
 class APIError(Exception):
-    def __init__(self, status, operation):
+    def __init__(self, status, operation, reason=""):
         self.status = status
-        super().__init__(f"Kalshi returned HTTP {status} for {operation}")
+        summary = f"Kalshi returned HTTP {status} for {operation}"
+        super().__init__(f"{reason} (HTTP {status})" if reason else summary)
+
+
+def rejection_reason(response):
+    # The exchange wraps most errors in "error". Request parsing errors use the root.
+    try:
+        payload = json.loads(response.read(8192))
+    except (ValueError, OSError, HTTPException, RecursionError):
+        return ""
+    if not isinstance(payload, dict):
+        return ""
+    error = payload.get("error")
+    if not isinstance(error, dict):
+        error = {}
+    parts = []
+    for field in ("code", "message", "details"):
+        value = error.get(field) or payload.get(field)
+        if isinstance(value, str):
+            value = " ".join(value.split())[:300]
+            if value and value not in parts:
+                parts.append(value)
+    return " · ".join(parts)
 
 
 class NoRedirect(HTTPRedirectHandler):
@@ -131,8 +156,11 @@ class Kalshi:
                     raise ValueError("Unexpected Kalshi response")
                 return data
         except HTTPError as exc:
-            exc.close()
-            raise APIError(exc.code, path) from None
+            try:
+                reason = rejection_reason(exc)
+            finally:
+                exc.close()
+            raise APIError(exc.code, path, reason) from None
 
     def pages(self, path, field, **filters):
         query = dict(subaccount=0, limit=100, **filters)
@@ -215,8 +243,8 @@ def next_attempt(c, ticker, account, side, sampled):
     if last is None:
         return 1
     if (last["state"] in ("unfilled", "quote_missed", "rate_limited") and last["account_id"] == account and last["side"] == side
-            and last["attempt"] < MAX_ATTEMPTS):
-        delay = RETRY_INTERVAL * 2 ** (last["attempt"] - 1) if last["state"] == "rate_limited" else RETRY_INTERVAL
+            ):
+        delay = RETRY_INTERVAL * 2 ** min(3, last["attempt"] - 1) if last["state"] == "rate_limited" else RETRY_INTERVAL
         if sampled >= last["opened"] + delay:
             return last["attempt"] + 1
     return None
@@ -236,11 +264,18 @@ def orderbook_quotes(data):
     return quotes
 
 
-def buy_limit(ask, confidence, flex_cents, affordable):
+def cash_contracts(cash, price):
+    # Round available cash down to cents so a fee rounded up cannot exceed it.
+    cash_dollars = Decimal(cash // 10_000) / 100
+    unit_cost = price + BTC_TAKER_RATE * price * (1 - price)
+    return int(cash_dollars // unit_cost)
+
+
+def buy_limit(ask, confidence, flex_cents, affordable, cash=None):
     ceiling = min(ask + Decimal(flex_cents) / 100, affordable)
 
     def qualifies(price):
-        return round(confidence - price, 12) >= 0
+        return round(confidence, 12) >= minimum_forecast(price) and (cash is None or cash_contracts(cash, price) >= 1)
 
     if ask > ceiling or not qualifies(ask):
         return None
@@ -257,8 +292,9 @@ class Execution:
     def __init__(self, mode="paper", api=None, per_order=0, per_day=0, flex_cents=DEFAULT_FLEX_CENTS):
         self.mode, self.api = mode, api
         self.per_order, self.per_day = per_order, per_day
-        self.flex_cents = flex_cents
+        self.flex_cents = min(10, max(0, flex_cents))
         self.balance = None
+        self.balance_index = None
         self.balance_at = None
         self.connection = "Waiting for the first balance check"
         self.next_check = 0
@@ -279,7 +315,7 @@ class Execution:
             setting = os.getenv("LIVE_PRICE_FLEX_CENTS", str(DEFAULT_FLEX_CENTS)).strip()
             if not re.fullmatch(r"[0-9]{1,2}", setting):
                 raise ValueError("Set LIVE_PRICE_FLEX_CENTS to a whole number from 0 to 99.")
-            flex = int(setting)
+            flex = min(10, int(setting))
         try:
             api = Kalshi.from_env()
         except ValueError as exc:
@@ -290,11 +326,25 @@ class Execution:
             return check
         return cls(mode, api, per_order, per_day, flex)
 
-    def read_balance(self):
+    def read_balance(self, ticker=None):
         self.next_check = time.time() + 60
-        data = self.api.call("GET", "/portfolio/balance", query={"subaccount": 0})
-        cash = micros(data["balance_dollars"]) if "balance_dollars" in data else micros(number(data["balance"]) / 100)
+        if ticker is None:
+            path, field, expected = "/series/KXBTC15M", "series", "KXBTC15M"
+        else:
+            path, field, expected = "/markets/" + quote(ticker, safe=""), "market", ticker
+        try:
+            metadata = self.api.call("GET", path)[field]
+            index = metadata["exchange_index"]
+            if metadata["ticker"] != expected or type(index) is not int or index < 0:
+                raise ValueError("Invalid exchange assignment")
+            data = self.api.call("GET", "/portfolio/balance", query={"subaccount": 0, "exchange_index": index})
+            cash = micros(data["balance_dollars"]) if "balance_dollars" in data else micros(number(data["balance"]) / 100)
+        except READ_ERRORS as exc:
+            self.balance = self.balance_index = self.balance_at = None
+            self.connection = "BTC exchange cash unavailable. " + issue(exc)
+            raise
         self.balance = cash
+        self.balance_index = index
         self.balance_at = time.time()
         self.connection = "Production balance verified"
         return cash
@@ -320,7 +370,7 @@ class Execution:
         cash = 0
         limited = None
         try:
-            cash = self.read_balance()
+            cash = self.read_balance(ticker)
             if next(self.api.pages("/portfolio/positions", "market_positions", ticker=ticker,
                                    count_filter="position"), None) is not None:
                 reason = "An existing Kalshi position uses this market."
@@ -364,24 +414,30 @@ class Execution:
             count = 0
             price = None
             if not reason and not quote_issue and not limited:
-                if budget < micros(book_ask):
-                    reason = "Insufficient live balance or remaining order/daily budget."
+                if cash_contracts(cash, book_ask) == 0:
+                    reason = (f"BTC exchange cash ${Decimal(cash) / MICROS:.2f} cannot cover "
+                              f"one contract at ${book_ask:.4f} plus estimated fees.")
+                elif budget < micros(book_ask):
+                    reason = "Remaining order or daily budget cannot cover one contract."
                 else:
-                    price = buy_limit(book_ask, confidence, self.flex_cents, Decimal(budget) / MICROS)
+                    ceiling = min(signal_ask + Decimal(self.flex_cents) / 100, Decimal('.99'))
+                    price = book_ask if book_ask <= ceiling else None
                     if price is None:
-                        quote_issue = f"Live ask ${book_ask} exceeds the adjusted forecast of {confidence:.2%}."
+                        quote_issue = f"Live ask {book_ask} exceeds paper-based ceiling {ceiling}."
+                    elif book_ask <= signal_ask - Decimal('.10') and (
+                        not order.get('chart_confirmed') or confidence <= Decimal('.5') or
+                        confidence <= book_ask + BTC_TAKER_RATE * book_ask * (1-book_ask)):
+                        price = None
+                        quote_issue = "Price dropped 10 cents or more; fresh chart confirmation required."
                     else:
-                        count = min(order["n"], depth, budget // micros(price))
+                        count = min(order["n"], depth, budget // micros(price), cash_contracts(cash, price))
             state = "unconfirmed"
             if reason:
                 state = "skipped"
             elif limited:
                 state = "rate_limited"
                 reason = limited + ". No order sent."
-                if attempt < MAX_ATTEMPTS:
-                    reason += " Will recheck if the trade still qualifies."
-                else:
-                    reason += " Market attempt limit reached."
+                reason += " Will recheck while the market is open."
             elif quote_issue:
                 state = "quote_missed"
             # Commit before sending. Only the winning worker may transmit this attempt,
@@ -463,8 +519,8 @@ class Execution:
         if self.api is not None and time.time() >= self.next_check:
             try:
                 self.read_balance()
-            except READ_ERRORS as exc:
-                self.connection = issue(exc)
+            except READ_ERRORS:
+                pass  # read_balance sets the dashboard status for failures on either path.
 
     def poll(self, db, *, refresh_balance=True):
         if self.api is None:
@@ -490,6 +546,7 @@ class Execution:
         rows = c.execute("""SELECT ticker, attempt, signal_price, side, opened, state, details, price, requested, filled,
                                    principal, fees, exchange_id, client_id FROM live_orders ORDER BY opened DESC LIMIT 50""")
         return dict(mode=self.mode, connection=self.connection, balance=self.balance, balance_at=self.balance_at,
+                    balance_index=self.balance_index,
                     per_order=self.per_order, per_day=self.per_day, used=day_used(c, time.time()),
                     max_attempts=MAX_ATTEMPTS, flex_cents=self.flex_cents,
                     orders=[dict(r) for r in rows])
