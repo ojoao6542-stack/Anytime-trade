@@ -12,8 +12,6 @@ from urllib.error import HTTPError
 from urllib.parse import quote, urlencode
 from urllib.request import HTTPRedirectHandler, Request, build_opener
 
-from strategy import minimum_forecast
-
 API_ROOT = "https://external-api.kalshi.com"
 API_PATH = "/trade-api/v2"
 MICROS = 1_000_000
@@ -271,19 +269,14 @@ def cash_contracts(cash, price):
     return int(cash_dollars // unit_cost)
 
 
-def buy_limit(ask, confidence, flex_cents, affordable, cash=None):
+def buy_limit(ask, flex_cents, affordable, cash):
+    # The caller has already checked that the quoted ask is affordable.
     ceiling = min(ask + Decimal(flex_cents) / 100, affordable)
-
-    def qualifies(price):
-        return round(confidence, 12) >= minimum_forecast(price) and (cash is None or cash_contracts(cash, price) >= 1)
-
-    if ask > ceiling or not qualifies(ask):
-        return None
     # Whole-cent prices are valid across the supported tick schedules. A valid
     # displayed fractional-cent ask can also be used as quoted.
     for cents in range(min(99, int(ceiling * 100)), int(ask * 100), -1):
         price = Decimal(cents) / 100
-        if qualifies(price):
+        if cash_contracts(cash, price) >= 1:
             return price
     return ask
 
@@ -361,7 +354,6 @@ class Execution:
         with db() as c:
             if attempt != next_attempt(c, ticker, account, order["side"], sampled):
                 return
-        confidence = number(order["confidence"])
         identity = "kalshi:btc-anytime:primary:" + ticker
         if attempt > 1:
             identity += f":attempt:{attempt}"
@@ -420,12 +412,8 @@ class Execution:
                 elif budget < micros(book_ask):
                     reason = "Remaining order or daily budget cannot cover one contract."
                 else:
-                    price = buy_limit(book_ask, confidence, self.flex_cents, Decimal(budget) / MICROS, cash)
-                    if price is None:
-                        quote_issue = (f"The ${book_ask} live ask requires a {minimum_forecast(book_ask):.2%} forecast. "
-                                       f"Adjusted forecast {confidence:.2%}.")
-                    else:
-                        count = min(order["n"], depth, budget // micros(price), cash_contracts(cash, price))
+                    price = buy_limit(book_ask, self.flex_cents, Decimal(budget) / MICROS, cash)
+                    count = min(order["n"], depth, budget // micros(price), cash_contracts(cash, price))
             state = "unconfirmed"
             if reason:
                 state = "skipped"
@@ -433,7 +421,7 @@ class Execution:
                 state = "rate_limited"
                 reason = limited + ". No order sent."
                 if attempt < MAX_ATTEMPTS:
-                    reason += " Will recheck if the trade still qualifies."
+                    reason += " Will recheck the same paper entry while the market is open."
                 else:
                     reason += " Market attempt limit reached."
             elif quote_issue:
