@@ -270,6 +270,37 @@ class LiveOrdersTest(unittest.TestCase):
         with engine.db() as c:
             self.assertEqual(live.day_used(c, time.time() + 86400), 0)
 
+    def test_live_dashboard_uses_actual_fills_and_saved_side_forecast(self):
+        self.signal(side="NO")
+        order = self.api.posts[0]
+        ticker = order["ticker"]
+        self.api.orders[ticker] = dict(ticker=ticker, client_order_id=order["client_order_id"],
+                                       order_id=ticker, status="canceled", fill_count_fp="3")
+        self.api.fills[ticker] = [
+            dict(ticker=ticker, order_id=ticker, fill_id=str(index), outcome_side="no",
+                 count_fp=qty, no_price_dollars=price, fee_cost=fee, created_time=stamp)
+            for index, (qty, price, fee, stamp) in enumerate([
+                ("1",".38",".01","2026-12-08T03:30:02Z"), ("2",".35",".02","2026-12-08T03:30:01Z")])]
+        self.execution.poll(engine.db)
+        with engine.db(True) as c:
+            item, = app.live_history(c)
+            self.assertAlmostEqual(item["entry"], .36)
+            self.assertEqual(item["forecast"], .52)
+            self.assertEqual(item["fill_time"], engine.stamp("2026-12-08T03:30:01Z"))
+            self.assertIsNone(item["pnl"])
+            c.execute("INSERT INTO observations(account,ticker,result) VALUES(1,?,'NO')",(ticker,))
+            self.assertAlmostEqual(app.live_history(c)[0]["pnl"], 1.89)
+            c.execute("UPDATE observations SET result='YES'")
+            self.assertAlmostEqual(app.live_history(c)[0]["pnl"], -1.11)
+            c.execute("UPDATE live_orders SET first_fill_time=NULL,entry_forecast=NULL")
+            c.execute("UPDATE observations SET actual=?,result='SCALAR',settlement_value=.25",
+                      (json.dumps(dict(side="NO",confidence=.76)),))
+            item, = app.live_history(c)
+            self.assertAlmostEqual(item["pnl"], 1.14)
+            self.assertIsNone(item["forecast"])
+            self.assertEqual(item["paper_forecast"], .76)
+            self.assertIsNone(item["fill_time"])
+
     def test_paused_paper_reset_does_not_rearm_real_money(self):
         app.control("pause", 1)
         self.assertEqual(app.control("reset", 1)[0], 200)
@@ -465,17 +496,15 @@ class LiveOrdersTest(unittest.TestCase):
         self.assertEqual(app.snapshot()["execution"]["used"], 660000)
 
     def test_flexible_limit_respects_budget_fees_and_fractional_prices(self):
-        def limit(ask, flex=2, affordable="1", cash=1_000_000, paper=None):
-            return live.buy_limit(Decimal(ask), flex, Decimal(affordable), cash, paper_price=Decimal(paper or ask))
+        def limit(ask, flex=2, affordable="1", cash=1_000_000):
+            return live.buy_limit(Decimal(ask), flex, Decimal(affordable), cash)
         self.assertEqual(limit(".33"), Decimal(".35"))
         self.assertEqual(limit(".362", flex=0), Decimal(".362"))
         self.assertEqual(limit(".36", affordable=".37"), Decimal(".37"))
         self.assertEqual(limit(".36", cash=380_000), Decimal(".36"))
         self.assertEqual(limit(".90"), Decimal(".92"))
         self.assertEqual(limit(".99", flex=10), Decimal(".99"))
-        self.assertEqual(limit(".61", flex=99, paper=".52"), Decimal(".62"))
-        self.assertEqual(limit(".6225", flex=99, paper=".5225"), Decimal(".6225"))
-        self.assertIsNone(limit(".6226", flex=0, paper=".5225"))
+
 
     def test_fresh_yes_ask_and_depth_before_submit(self):
         ticker = "KXBTC15M-A"
@@ -558,11 +587,11 @@ class LiveOrdersTest(unittest.TestCase):
         self.assertFalse(self.api.posts)
         self.assertIn("estimated fees", self.orders()[self.market["ticker"]]["details"])
 
-    def test_fourth_try_buys_at_original_paper_price_plus_ten_cents(self):
+    def test_fourth_try_buys_above_paper_when_new_forecast_covers_live_ask(self):
         clock = self.retry_market()
         ticker = self.market["ticker"]
         self.market.update(no_ask_dollars=".52", yes_ask_dollars=".49")
-        self.execution.flex_cents = 99
+        self.execution.flex_cents = 0
         with patch.object(engine, "chart_signal", return_value=(.46, [1,0,0,0,0])):
             for yes, no in ((".19", ".82"), (".38", ".63"), (".39", ".6201")):
                 self.api.set_asks(ticker, yes, no)
@@ -573,11 +602,13 @@ class LiveOrdersTest(unittest.TestCase):
                 clock.return_value += 10
                 self.market.update(no_ask_dollars=".82", yes_ask_dollars=".19")
         engine.init()
-        self.api.set_asks(ticker, ".39", ".62")
-        engine.cycle()
+        self.api.set_asks(ticker, ".19", ".82")
+        with patch.object(engine, "chart_signal", return_value=(.10, [1,0,0,0,0])):
+            engine.cycle()
         row = self.orders()[ticker]
-        self.assertEqual((row["signal_price"], row["price"], row["attempt"]), ("0.52", "0.62", 4))
-        self.assertEqual([(p["side"], p["price"]) for p in self.api.posts], [("ask", "0.3800")])
+        self.assertEqual((row["signal_price"], row["price"], row["attempt"]), ("0.52", "0.82", 4))
+        self.assertEqual([(p["side"], p["price"]) for p in self.api.posts], [("ask", "0.1800")])
+
 
 
 class SigningTest(unittest.TestCase):

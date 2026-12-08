@@ -1,0 +1,39 @@
+<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><meta name="color-scheme" content="dark"><title>Live trades · Bitcoin Anytime</title>
+<style>
+:root{color-scheme:dark;--bg:#101819;--panel:#182426;--border:#354547;--muted:#b2c4c1;--text:#f3f6ee;--gain:#a4e3bb;--loss:#ffad97}*{box-sizing:border-box}body{margin:0;background:var(--bg);color:var(--text);font:16px/1.5 system-ui,sans-serif;font-variant-numeric:tabular-nums}main{max-width:1000px;margin:auto;padding:26px clamp(16px,4vw,44px) 64px}a{color:#c1d5d1;text-decoration:none}a:hover{text-decoration:underline}header{margin:26px 0 20px}h1{font-size:clamp(36px,6vw,56px);letter-spacing:-.05em;margin:0;line-height:1.12}h2{font-size:23px;margin:0}small,.muted,.label{color:var(--muted)}.summary{background:var(--panel);border:1px solid var(--border);border-radius:16px;padding:20px 24px;margin-bottom:30px}.summary strong{display:block;font-size:36px;letter-spacing:-.04em}.gain{color:var(--gain)}.loss{color:var(--loss)}.bar,.top,.pager{display:flex;justify-content:space-between;align-items:center;gap:12px}.bar{margin-bottom:12px;flex-wrap:wrap}.bar label{color:var(--muted);font-size:14px}select,button{font:inherit;color:var(--text);background:var(--panel);border:1px solid var(--border);border-radius:7px;padding:7px 11px}button{cursor:pointer}button:disabled{opacity:.45;cursor:default}article{border-top:1px solid var(--border);padding:16px 0}.market{overflow-wrap:anywhere;font-size:14px;color:var(--muted)}.side{font-size:18px;font-weight:700;margin-right:10px}.top strong{white-space:nowrap}.metrics{display:grid;grid-template-columns:repeat(4,1fr);gap:12px;margin:12px 0 0}.metrics dt{font-size:13px;color:var(--muted)}.metrics dd{margin:1px 0 0}.pager{margin-top:14px}.empty{padding:30px 0;color:var(--muted)}[hidden]{display:none!important}@media(max-width:600px){.metrics{grid-template-columns:1fr 1fr}.top{align-items:start}.side,.market{display:block}.market{font-size:12px}.summary{padding:16px}.bar label{display:grid;gap:3px}}
+</style></head><body><main><nav><a href="/">← Bitcoin Anytime</a></nav><header><h1>Live trades</h1><small>BTC 15-minute markets · New Orleans time</small></header>
+<section class="summary" aria-label="Live results"><span class="label">Net settlement P/L</span><strong id="net">—</strong><small id="counts">Loading fills…</small><div><small>Based on bot fills held to settlement.</small></div></section>
+<section><div class="bar"><h2>Filled trades</h2><label>Entry date <select id="day"><option value="">All dates</option></select></label></div><p id="error" role="status"></p><div id="history"></div><div id="pager" class="pager" hidden><button id="prev">Previous</button><small id="page"></small><button id="next">Next</button></div></section>
+</main><script>
+const byId=id=>document.getElementById(id);
+const money=new Intl.NumberFormat("en-US",{style:"currency",currency:"USD"});
+const dayFmt=new Intl.DateTimeFormat("en-CA",{year:"numeric",month:"2-digit",day:"2-digit",timeZone:"America/Chicago"});
+const timeFmt=new Intl.DateTimeFormat("en-US",{month:"short",day:"numeric",year:"numeric",hour:"numeric",minute:"2-digit",second:"2-digit",timeZone:"America/Chicago"});
+const at=t=>new Date((t.fill_time??t.submitted)*1000);
+const cents=p=>p==null?"Unavailable":(p*100).toLocaleString("en-US",{maximumFractionDigits:2})+"¢";
+const percent=p=>(p*100).toFixed(1)+"%";
+function node(tag,text,cls){const n=document.createElement(tag);n.textContent=text;if(cls)n.className=cls;return n;}
+function amount(n){return (n>0?"+":"")+money.format(n);}
+function tone(n){return n>0?"gain":n<0?"loss":"";}
+function card(t){
+ const box=document.createElement("article"),top=node("div","","top"),name=node("div","");
+ name.append(node("span",t.side,"side"),node("span",t.ticker,"market"));
+ top.append(name,node("strong",t.pnl!=null?amount(t.pnl):t.result?"P/L unavailable":"Awaiting settlement",tone(t.pnl)));
+ const list=node("dl","","metrics");
+ const forecast=t.forecast!=null?percent(t.forecast):t.paper_forecast!=null?percent(t.paper_forecast)+" (paper only)":"Not recorded";
+ for(const [k,v] of [[t.fill_time==null?"Order submitted":"First fill",timeFmt.format(at(t))],["Average entry",cents(t.entry)],["Forecast · "+t.side,forecast],["Contracts filled",String(t.qty)]]){const cell=node("div","");cell.append(node("dt",k),node("dd",v));list.append(cell);}
+ box.append(top,list);return box;
+}
+let trades=[],page=0;
+function render(){
+ const day=byId("day").value,shown=trades.filter(t=>!day||dayFmt.format(at(t))===day),settled=shown.filter(t=>t.pnl!=null);
+ const total=settled.reduce((s,t)=>s+t.pnl,0),net=byId("net");net.textContent=settled.length?amount(total):"—";net.className=settled.length?tone(total):"";
+ byId("counts").textContent=settled.length+" with settlement P/L · "+shown.length+" filled trades · After fees";
+ const pages=Math.max(1,Math.ceil(shown.length/20));page=Math.min(page,pages-1);
+ byId("history").replaceChildren(...(shown.length?shown.slice(page*20,page*20+20).map(card):[node("p","No confirmed live fills for this period.","empty")]));
+ byId("pager").hidden=pages<2;byId("prev").disabled=!page;byId("next").disabled=page+1===pages;byId("page").textContent=(page+1)+" / "+pages;
+}
+byId("day").onchange=()=>{page=0;render()};byId("prev").onclick=()=>{page--;render()};byId("next").onclick=()=>{page++;render()};
+async function refresh(){try{const response=await fetch("/live-trades.json",{cache:"no-store"});if(!response.ok)throw Error();trades=await response.json();const select=byId("day"),previous=select.value,dates=[...new Set(trades.map(t=>dayFmt.format(at(t))))];select.replaceChildren(new Option("All dates",""),...dates.map(d=>new Option(d,d)));if(dates.includes(previous))select.value=previous;byId("error").textContent="";render();}catch{byId("error").textContent="Could not refresh live fills. Check your connection or sign in again.";}finally{setTimeout(refresh,10000);}}
+refresh();
+</script></body></html>
