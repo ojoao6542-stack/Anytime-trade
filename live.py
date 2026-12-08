@@ -12,7 +12,6 @@ from urllib.error import HTTPError
 from urllib.parse import quote, urlencode
 from urllib.request import HTTPRedirectHandler, Request, build_opener
 
-from strategy import minimum_forecast
 
 API_ROOT = "https://external-api.kalshi.com"
 API_PATH = "/trade-api/v2"
@@ -275,7 +274,7 @@ def buy_limit(ask, confidence, flex_cents, affordable, cash=None):
     ceiling = min(ask + Decimal(flex_cents) / 100, affordable)
 
     def qualifies(price):
-        return round(confidence, 12) >= minimum_forecast(price) and (cash is None or cash_contracts(cash, price) >= 1)
+        return round(confidence, 12) >= float(price) and (cash is None or cash_contracts(cash, price) >= 1)
 
     if ask > ceiling or not qualifies(ask):
         return None
