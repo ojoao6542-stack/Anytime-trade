@@ -1,10 +1,8 @@
 # Bitcoin Anytime for Kalshi
 
-This version can automatically place real-money limit orders on the primary Kalshi account for the KXBTC15M strategy. It starts in **paper** mode. Your existing Anytime database, model and paper dashboard are compatible. Live orders use an independent forecast.
+This version can automatically place real-money limit orders on the primary Kalshi account for the KXBTC15M strategy. It starts in **paper** mode. Your existing Anytime database, model and paper dashboard are compatible. Only new qualifying paper entries observed while live execution is enabled can trigger a real order.
 
 ## Update your existing Render service
-
-Extract the ZIP and deploy the included files together to your existing Anytime service. Open the live dashboard to see both forecasts and the settled comparison.
 
 1. Extract this ZIP. Upload the files at the root of the GitHub repository connected to your **Anytime** service. Include the new `live.py` and `requirements.txt` alongside `app.py`. Keep your private key out of the repository.
 2. In that Render service's **Settings**, set **Build Command** to `python -m pip install -r requirements.txt` and **Start Command** to `python app.py`. Keep your existing `DASHBOARD_PASSWORD`.
@@ -27,7 +25,7 @@ Extract the ZIP and deploy the included files together to your existing Anytime 
 | `LIVE_MAX_ORDER_USD` | Your maximum contract purchase amount per order, in dollars |
 | `LIVE_MAX_DAILY_SPEND_USD` | Your maximum total contract purchase amount per UTC day, in dollars |
 | `KALSHI_MODE` | `live` |
-| `LIVE_PRICE_FLEX_CENTS` | Optional room above a cheaper ask on the first submission, bounded by the independent forecast (0 by default). The submitted limit must fit the available cash and spending caps. |
+| `LIVE_PRICE_FLEX_CENTS` | Optional. Set to 0 (the default) to match the latest ask exactly. A positive value allows that many cents above the latest ask, within the adjusted forecast and budget. Accepts whole cents from 0 to 99. |
 
 Enter amounts as positive numbers in dollars and cents without a dollar sign. You choose both limits. They apply to **contract cost before fees**. Kalshi's actual fees appear separately and add to your total cash outlay. The strategy's entry threshold uses the quoted price before fees. Daily spend counts purchases and pending reservations. Wins do not replenish it. The older `DAILY_LOSS_LIMIT` setting applies to the paper strategy and is separate from the live spending caps.
 
@@ -37,19 +35,19 @@ For Kalshi credentials, open your production account's **Account & security → 
 
 ## Real orders and fills
 
-Each live scan evaluates both sides independently of paper. The model uses 30 completed one-minute Coinbase closes, five-minute BTC trend and volatility, current spot, the market target, and time remaining. During the final minute it estimates the remaining average needed using timestamped spot samples. It waits if required data are missing. It adjusts probabilities using earlier settled markets from the same forecast band, market phase and spot source. The chosen side needs at least 60% forecast and a current ask strictly below its forecast before fees. The dashboard compares the raw five-minute baseline with the independent forecast on paired observations. Hypothetical net results assume one contract at the observed ask and an estimated fee.
+After a paper entry qualifies, the worker checks the live account and then reads Kalshi’s order book for the same market and side. By default it sets the immediate-or-cancel buy limit to the current best ask. For example, if the signal showed 37¢ and the live quote is now 41¢, a 41% or higher forecast qualifies on price. A 40% forecast would skip that quote. The same rule applies when the ask falls and on each retry. An explicit positive `LIVE_PRICE_FLEX_CENTS` allows extra room above the latest quote. For an existing service with a positive value set, change it to 0 to match the ask exactly.
 
 The worker sizes whole contracts using the maximum price it could pay, available depth, the signal budget, account balance and both live spending caps. A live order can be smaller than the paper strategy’s $20 minimum. The worker checks quote spread, signal freshness, existing positions and resting orders. A changing book can produce a partial fill, a better price or no fill. Another bot trading the same account at the same instant can affect its net position. [Kalshi order book](https://docs.kalshi.com/getting_started/orderbook_responses) · [Kalshi order instructions](https://docs.kalshi.com/api-reference/orders/create-order-v2)
 
 **Pause real and paper entries** stops new submissions. A request already sent can still fill. **Check** mode keeps reading confirmations for outstanding attempts. **Paper** mode makes no private API calls. The dashboard's recent Kalshi orders show full, partial, unfilled, rejected, skipped and unconfirmed attempts. Each row shows its attempt number, the observed signal ask, and the highest price the bot could pay in the Buy limit column. Actual contract cost and fees come from matched exchange fills. The paper performance charts and P/L are simulated.
 
-Each attempted order has a client ID recorded before sending. If a response is lost, the worker searches the exchange order history and reads the fills. An HTTP 429 during a pre-order check records a rate-limited attempt. Consecutive rate limits delay the next check by at least 10, 20, 40 and then 60 seconds. A 429 during submission requires order reconciliation before another submission.
+Each attempted order has a client ID recorded before sending. If a response is lost, the worker searches Kalshi's order history and reads the fills. An HTTP 429 on a balance, position, resting-order or order-book check records **Rate limited** with zero contracts sent. The worker waits at least 10 seconds after the first rate-limited attempt or 20 after the second. It checks the signal, account and current ask again while the market is open. Each check counts toward the three-attempt market limit. A 429 on order submission still requires reconciliation before another submission. Dashboard balance refreshes yield to trade checks.
 
-A confirmed zero-fill order or a missed quote can trigger another attempt at least 10 seconds later while the market is open. There is no attempt-count limit. Each retry reevaluates the forecast and checks the current quote, depth, balance and spending limits. Any partial or full fill ends retries. Pending confirmations, rejections and skipped attempts block further submissions for that market. Attempt history and reservations persist across restarts. Each market contributes at most one paper entry to the ledger.
+A confirmed zero-fill order or a missed quote can trigger another attempt on the same side, up to three attempts total per market. A missed quote uses one attempt and reserves no money. The worker checks fresh quotes, depth, forecast, available balance, and spending limits at least 10 seconds after the previous attempt started. It stops after any partial or full fill. Pending confirmations, rejections and other skipped attempts block further submissions for that market. A restart preserves the attempt count. Legacy orders without an account identity remain ineligible for retries. Each market still contributes at most one paper entry to the ledger and to calibration. An ambiguous attempt reserves its maximum principal for its original UTC submission day until confirmed. A missing exchange record remains marked **unconfirmed**. Its reference can be checked against Kalshi order history. Archive and reset applies to paper cash and learning. The live order journal and current day's spending persist.
 
 For a fresh installation, the included Render Blueprint provisions a paid Starter service with a 1 GB persistent disk in paper mode. For an upgrade, change the existing service using the steps above to keep its disk and history.
 
-## Paper entry rules
+## Entry rules
 
 Anytime can enter once per market from open until just before close, including the final minute. Every whole-cent ask from 1¢ through 99¢ is eligible when quoted depth, spread (up to 10¢), chart direction, available risk budget and adjusted forecast qualify. The minimum forecast equals the price of the chosen side, with zero extra margin. A 75¢ ask requires a 75% adjusted forecast. Fees can make a trade at that threshold unprofitable. Paper results assume the displayed ask, zero fees and no slippage. The worker polls periodically and can miss short-lived quotes.
 
@@ -93,7 +91,3 @@ Each paper account tests its own forecasts starting with new eligible entries af
 After 30 settled opportunities, the bot fits a factor between zero and one using its own recent results. For a favored side, the adjusted forecast is 50% plus that factor times the original distance above 50%. A factor of 0.75 takes an 80% forecast to 72.5%. The candidate is frozen for the next 40 eligible outcomes. It takes effect only if Brier score improves by at least 0.005, at least 12 hypothetical entries qualify, and the adjusted entries show positive simulated P/L at least as high as the incumbent on the same first quotes, normalized to $20 risk each. Skipped entries count as zero in that comparison. A new round then begins. A rejected candidate cannot change the active adjustment.
 
 Entry checks use the validated probability and the bot's existing price, timing and risk rules. The dashboard groups settled trades by the confidence used when the trade opened. Raw average, used average and win rate refer to the same trades. This entry calibration is separate from any chart-model training or timed forecast-accuracy panel. Older fills retain their original forecasts.
-
-## Live trade dashboard
-
-Open **View live trade dashboard** from the real-money orders panel, or visit `/live` on your existing service after signing in. Trades use the first confirmed fill timestamp and volume-weighted entry. New independent orders store the forecast used for the chosen side and its five-minute baseline. Older records may show submission time or a separately labeled paper forecast. The settlement P/L includes recorded exchange fees and assumes the bot fills are held to settlement. Use the New Orleans entry date to filter the history.
