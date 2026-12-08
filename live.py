@@ -5,7 +5,7 @@ import os
 import re
 import time
 import uuid
-from decimal import Decimal, InvalidOperation, ROUND_CEILING
+from decimal import Decimal, InvalidOperation
 from http.client import HTTPException
 from pathlib import Path
 from urllib.error import HTTPError
@@ -358,8 +358,6 @@ class Execution:
         if not ticker.startswith("KXBTC15M-") or order["side"] not in ("YES", "NO"):
             return
         attempt = order.get("live_attempt", 1)
-        # The first signal has just passed paper's chart and calibration checks.
-        forecast = order.get("confidence") if attempt == 1 else order.get("live_probability")
         with db() as c:
             if attempt != next_attempt(c, ticker, account, order["side"], sampled):
                 return
@@ -442,16 +440,6 @@ class Execution:
                                       paper_price=signal_ask)
                     if price is not None:
                         count = min(order["n"], depth, budget // micros(price), cash_contracts(cash, price))
-                        estimated_fee = (BTC_TAKER_RATE * count * price * (1 - price)).quantize(
-                            Decimal(".01"), rounding=ROUND_CEILING)
-                        if forecast is None:
-                            quote_issue = "Current chart unavailable or no longer supports the original side."
-                        elif not (0 < number(forecast) <= 1 and
-                                  number(forecast) * count > price * count + estimated_fee):
-                            quote_issue = (f"Updated {order['side']} forecast {number(forecast):.1%} "
-                                           f"does not cover the ${price:.4f} buy limit plus estimated fees.")
-                        if quote_issue:
-                            count = 0
             state = "unconfirmed"
             if reason:
                 state = "skipped"

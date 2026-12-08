@@ -320,7 +320,7 @@ class LiveOrdersTest(unittest.TestCase):
         self.assertEqual(len(self.api.posts), 1)
         clock.return_value += 15
         self.market.update(no_ask_dollars=".36", yes_ask_dollars=".65", no_ask_size_fp="1")
-        self.chart["direction"] = "DOWN"  # The current chart still supports the paper side.
+        self.chart["direction"] = "UP"  # The recorded NO entry controls the retry.
         self.api.set_asks(self.market["ticker"], ".62", ".39")
         engine.init()  # Resume the open market on the same database.
         with ThreadPoolExecutor(2) as pool:
@@ -514,49 +514,35 @@ class LiveOrdersTest(unittest.TestCase):
         engine.cycle()
         self.assertEqual(self.api.posts[0]["price"], "0.6100")
 
-    def test_drop_requires_new_forecast_and_current_direction_without_changing_paper(self):
+    def test_retry_uses_paper_side_even_when_live_ask_exceeds_forecast(self):
         clock = self.retry_market()
         ticker = self.market["ticker"]
-        self.market.update(no_ask_dollars=".52", yes_ask_dollars=".49")
-        self.api.set_asks(ticker, ".19", ".82")
-        with patch.object(engine, "chart_signal", return_value=(.40, [1,0,0,0,0])):
+        with patch.object(engine, "chart_signal", return_value=(.66, [1,0,0,0,0])):
+            engine.cycle()  # Paper buys NO at 33 cents on a 34% forecast.
+            self.assertEqual(len(self.api.posts), 1)
+            self.confirm_last()
+            clock.return_value += 15
+            self.api.set_asks(ticker, ".59", ".42")
             engine.cycle()
-        def paper_records():
-            with engine.db() as c:
-                return tuple(tuple(tuple(row) for row in c.execute("SELECT * FROM " + table))
-                             for table in ("observations", "confidence_samples", "confidence_policy"))
-        original = paper_records()
-        self.assertEqual(app.snapshot()["open_count"], 1)
-        self.api.set_asks(ticker, ".79", ".22")
-        for direction, yes, reason in (("DOWN", .85, "15.0%"),
-                                       ("UP", .40, "chart"),
-                                       ("DOWN", .78, "estimated fees")):
-            clock.return_value += 10
-            self.chart["direction"] = direction
-            with patch.object(engine, "chart_signal", return_value=(yes, [1,0,0,0,0])):
-                engine.cycle()
-            self.assertFalse(self.api.posts)
-            self.assertIn(reason, self.orders()[ticker]["details"])
-            self.assertEqual(paper_records(), original)
-            self.assertEqual(app.snapshot()["execution"]["used"], 0)
-        clock.return_value += 10
-        with patch.object(engine, "chart_signal", return_value=(.60, [1,0,0,0,0])):
-            engine.cycle()
-        self.assertEqual([(p["side"], p["price"]) for p in self.api.posts], [("ask", "0.7800")])
-        self.assertEqual(paper_records(), original)
+            self.assertEqual(len(self.api.posts), 2)
+            self.assertEqual((self.api.posts[-1]["side"], self.api.posts[-1]["price"]), ("ask", "0.5800"))
+            latest = app.snapshot()["execution"]["orders"][0]
+            self.assertEqual((latest["ticker"], latest["attempt"], latest["price"]), (ticker, 2, "0.42"))
+            self.assertEqual(app.snapshot()["open_count"], 1)
 
-    def test_paper_accepts_break_even_while_live_waits_for_fee_coverage(self):
+    def test_75_cent_no_ask_requires_75_percent_from_scan_to_live(self):
         self.retry_market()
         self.market.update(no_ask_dollars=".75", yes_ask_dollars=".26")
         self.api.set_asks(self.market["ticker"], ".26", ".75")
         with patch.object(engine, "chart_signal", return_value=(.251, [1,0,0,0,0])):
             engine.cycle()
+        self.assertFalse(self.api.posts)
         self.assertEqual(app.snapshot()["open_count"], 0)
         with patch.object(engine, "chart_signal", return_value=(.25, [1,0,0,0,0])):
             engine.cycle()
-        self.assertEqual(app.snapshot()["open_count"], 1)
-        self.assertFalse(self.api.posts)
-        self.assertIn("estimated fees", self.orders()[self.market["ticker"]]["details"])
+        self.assertEqual(len(self.api.posts), 1)
+        self.assertEqual(self.orders()[self.market["ticker"]]["price"], "0.75")
+        self.assertEqual(self.api.posts[0]["side"], "ask")
 
     def test_fourth_try_buys_at_original_paper_price_plus_ten_cents(self):
         clock = self.retry_market()
