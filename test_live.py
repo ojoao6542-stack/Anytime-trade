@@ -86,7 +86,7 @@ class LiveOrdersTest(unittest.TestCase):
         self.addCleanup(tmp.cleanup)
         self.enterContext(patch.object(engine, "PATH", str(Path(tmp.name) / "anytime.sqlite3")))
         self.api = Exchange()
-        self.execution = live.Execution("live", self.api, 3_000_000, 5_000_000)
+        self.execution = live.Execution("live", self.api, 3_000_000, 5_000_000, independent=False)
         self.enterContext(patch.object(live, "execution", self.execution))
         engine.init()
 
@@ -347,9 +347,7 @@ class LiveOrdersTest(unittest.TestCase):
         self.assertEqual((self.api.posts[0]["side"], self.api.posts[0]["price"]), ("ask", "0.6700"))
         first = app.snapshot()
         self.confirm_last()
-        engine.cycle()  # Too soon.
-        self.assertEqual(len(self.api.posts), 1)
-        clock.return_value += 15
+        # Immediate fallback is eligible as soon as the zero fill is confirmed.
         self.market.update(no_ask_dollars=".36", yes_ask_dollars=".65", no_ask_size_fp="1")
         self.chart["direction"] = "DOWN"  # The current chart still supports the paper side.
         self.api.set_asks(self.market["ticker"], ".62", ".39")
@@ -442,7 +440,7 @@ class LiveOrdersTest(unittest.TestCase):
         engine.cycle()
         engine.cycle()
         self.assertEqual(len(reads), 3)
-        self.assertEqual([(p["price"], p["count"]) for p in self.api.posts], [("0.5900", "1.00")])
+        self.assertEqual([(p["price"], p["count"]) for p in self.api.posts], [("0.6700", "1.00")])
 
     def test_submit_429_requires_confirmation(self):
         clock = self.retry_market()
@@ -514,15 +512,15 @@ class LiveOrdersTest(unittest.TestCase):
         self.assertEqual((body["price"], body["count"]), ("0.3970", "2.00"))
         self.assertEqual(app.snapshot()["execution"]["used"], 794000)
 
-    def test_higher_live_ask_resizes_first_order_within_its_signal_budget(self):
+    def test_higher_live_ask_keeps_first_order_at_paper_price(self):
         ticker = "KXBTC15M-REPRICE"
         self.api.set_asks(ticker, ".41", ".60")
         now = time.time()
         order = {"side": "YES", "price": .37, "n": 7, "confidence": .55}
         self.execution.on_signal(engine.db, 1, ticker, now + 60, now, order)
         body = self.api.posts[0]
-        self.assertEqual((body["price"], body["count"]), ("0.4100", "6.00"))
-        self.assertEqual(app.snapshot()["execution"]["used"], 2460000)
+        self.assertEqual((body["price"], body["count"]), ("0.3700", "7.00"))
+        self.assertEqual(app.snapshot()["execution"]["used"], 2590000)
 
     def test_wide_live_spread_uses_the_current_ask(self):
         self.api.set_asks("KXBTC15M-A", ".39", ".80")
@@ -540,21 +538,49 @@ class LiveOrdersTest(unittest.TestCase):
         clock.return_value += 15
         self.api.set_asks(ticker, ".65", ".39")
         engine.cycle()
-        self.assertEqual(self.api.posts[0]["price"], "0.6100")
+        self.assertEqual(self.api.posts[0]["price"], "0.6700")
 
-    def test_first_scan_mirrors_52_cent_no_at_58_even_with_52_8_percent_forecast(self):
+    def test_paper_price_then_immediate_new_ask_after_confirmed_miss(self):
         self.retry_market()
         ticker = self.market["ticker"]
         self.market.update(no_ask_dollars=".52", yes_ask_dollars=".49")
         self.api.set_asks(ticker, ".43", ".58")
-        with patch.object(engine, "chart_signal", return_value=(.472, [1,0,0,0,0])):
+        call = self.api.call
+        def exchange(method, path, **args):
+            reply = call(method, path, **args)
+            if method == "POST" and len(self.api.posts) == 1:
+                self.api.orders[reply["order_id"]] = dict(ticker=ticker, order_id=reply["order_id"],
+                    status="canceled", fill_count_fp="0", client_order_id=args["body"]["client_order_id"])
+                self.api.set_asks(ticker, ".41", ".60")
+            return reply
+        with patch.object(self.api, "call", side_effect=exchange), patch.object(
+                engine, "chart_signal", return_value=(.472, [1,0,0,0,0])):
             engine.cycle()
-        row = self.orders()[ticker]
-        self.assertEqual((row["signal_price"], row["price"], row["side"], row["attempt"]),
-                         ("0.52", "0.58", "NO", 1))
-        self.assertEqual([(p["ticker"], p["side"], p["price"]) for p in self.api.posts],
-                         [(ticker, "ask", "0.4200")])
+        self.assertEqual([(p["side"], p["price"]) for p in self.api.posts],
+                         [("ask", "0.4800"), ("ask", "0.4000")])
         self.assertEqual(app.snapshot()["open_count"], 1)
+        row = self.orders()[ticker]
+        self.assertEqual((row["signal_price"],row["price"],row["attempt"]),("0.52","0.60",2))
+
+    def test_partial_first_fill_never_falls_back(self):
+        clock = self.retry_market()
+        ticker = self.market["ticker"]
+        call = self.api.call
+        def exchange(method, path, **args):
+            reply = call(method, path, **args)
+            if method == "POST":
+                key = reply["order_id"]
+                self.api.orders[key] = dict(ticker=ticker, order_id=key, status="canceled",
+                    fill_count_fp="1", client_order_id=args["body"]["client_order_id"])
+                self.api.fills[key] = [dict(ticker=ticker, order_id=key, fill_id="one",
+                    outcome_side="no", count_fp="1", no_price_dollars=".33", fee_cost=".01")]
+            return reply
+        with patch.object(self.api, "call", side_effect=exchange):
+            engine.cycle()
+            clock.return_value += 15
+            engine.cycle()
+        self.assertEqual(self.orders()[ticker]["state"], "partial")
+        self.assertEqual(len(self.api.posts), 1)
 
     def test_retry_mirrors_even_after_chart_reverses_and_price_jumps(self):
         clock = self.retry_market()

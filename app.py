@@ -50,7 +50,7 @@ def live_history(c):
             pnl = float(payout - Decimal(cost + fees) / live.MICROS)
         paper = json.loads(row["paper_trade"]) if row["paper_trade"] else {}
         paper_forecast = paper.get("confidence") if paper.get("side") == row["side"] else None
-        trades.append(dict(paper_forecast=paper_forecast, ticker=row["ticker"], side=row["side"], qty=float(qty),
+        trades.append(dict(baseline=row["baseline_forecast"], paper_forecast=paper_forecast, ticker=row["ticker"], side=row["side"], qty=float(qty),
                            entry=float(Decimal(cost) / live.MICROS / qty) if cost is not None else None,
                            forecast=row["entry_forecast"], fill_time=row["first_fill_time"],
                            submitted=row["opened"], pnl=pnl, result=result, fees=fees))
@@ -217,6 +217,10 @@ class Handler(BaseHTTPRequestHandler):
             return self.reply(200,HTML,"text/html; charset=utf-8")
         if path=="/live":
             return self.reply(200,LIVE_HTML,"text/html; charset=utf-8")
+        if path=="/live-comparison.json":
+            with engine.db() as c:
+                summary = engine.chart_live.report(c,engine.account(c)["id"])
+            return self.reply(200,json.dumps(summary,allow_nan=False).encode(),"application/json")
         if path=="/live-trades.json":
             with engine.db() as c:
                 history = live_history(c)

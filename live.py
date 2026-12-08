@@ -220,7 +220,7 @@ def init(c):
                       SELECT {fields},1,price FROM live_orders_legacy""")
         c.execute("DROP TABLE live_orders_legacy")
     columns = {row[1] for row in c.execute("PRAGMA table_info(live_orders)")}
-    for name in ("entry_forecast", "first_fill_time"):
+    for name in ("entry_forecast", "first_fill_time", "baseline_forecast"):
         if name not in columns:
             c.execute(f"ALTER TABLE live_orders ADD COLUMN {name} REAL")
     c.execute("CREATE INDEX IF NOT EXISTS live_orders_by_time ON live_orders(opened)")
@@ -239,13 +239,17 @@ def order_body(ticker, side, price, count, client_id):
                 self_trade_prevention_type="taker_at_cross", client_order_id=client_id)
 
 
-def next_attempt(c, ticker, account, side, sampled):
+def next_attempt(c, ticker, account, side, sampled, *, independent=False):
     last = c.execute("""SELECT attempt,state,opened,account_id,side FROM live_orders
                         WHERE ticker=? ORDER BY attempt DESC LIMIT 1""", (ticker,)).fetchone()
     if last is None:
         return 1
-    if last["account_id"] != account or last["side"] != side or last["state"] not in ("unfilled", "quote_missed", "rate_limited"):
+    if last["account_id"] != account or (not independent and last["side"] != side) or last["state"] not in ("unfilled", "quote_missed", "rate_limited"):
         return None
+    if last["state"] == "unfilled" and not c.execute(
+            "SELECT 1 FROM live_orders WHERE ticker=? AND attempt<? AND requested>0 LIMIT 1",
+            (ticker, last["attempt"])).fetchone():
+        return last["attempt"] + 1
     delay = RETRY_INTERVAL
     if last["state"] == "rate_limited":
         # Look back only far enough to reach the one-minute backoff.
@@ -296,9 +300,10 @@ def buy_limit(ask, flex_cents, affordable, cash):
 
 
 class Execution:
-    def __init__(self, mode="paper", api=None, per_order=0, per_day=0, flex_cents=DEFAULT_FLEX_CENTS):
+    def __init__(self, mode="paper", api=None, per_order=0, per_day=0, flex_cents=DEFAULT_FLEX_CENTS, independent=True):
         self.mode, self.api = mode, api
         self.per_order, self.per_day = per_order, per_day
+        self.independent = independent
         self.flex_cents = flex_cents
         self.balance = None
         self.balance_index = None
@@ -363,9 +368,11 @@ class Execution:
             return
         attempt = order.get("live_attempt", 1)
         with db() as c:
-            if attempt != next_attempt(c, ticker, account, order["side"], sampled):
+            if attempt != next_attempt(c, ticker, account, order["side"], sampled, independent=self.independent):
                 return
-            if attempt > 1:
+            first_order = not c.execute(
+                "SELECT 1 FROM live_orders WHERE ticker=? AND requested>0 LIMIT 1", (ticker,)).fetchone()
+            if attempt > 1 and not self.independent:
                 # Older workers send a recalculated quote on retries. Read the committed paper fill.
                 paper = c.execute("""SELECT actual FROM observations
                                      WHERE account=? AND ticker=? AND actual IS NOT NULL AND result IS NULL""",
@@ -377,6 +384,8 @@ class Execution:
                     return
                 order = original
         forecast = order.get("confidence")
+        if self.independent and (forecast is None or not Decimal(".60") <= number(forecast) <= 1):
+            return
         signal_ask = number(order["price"])
         if not 0 < signal_ask < 1 or signal_ask != signal_ask.quantize(Decimal(".0001")):
             return
@@ -415,7 +424,7 @@ class Execution:
                 else:
                     quote_issue = "Live order book unavailable. " + issue(exc)
         with db(True) as c:
-            if attempt != next_attempt(c, ticker, account, order["side"], sampled):
+            if attempt != next_attempt(c, ticker, account, order["side"], sampled, independent=self.independent):
                 return
             now = time.time()
             row = c.execute("""SELECT a.enabled FROM anytime_accounts a WHERE a.id=? AND NOT EXISTS
@@ -429,30 +438,38 @@ class Execution:
             count = 0
             price = None
             if not reason and not quote_issue and not limited:
-                if cash_contracts(cash, book_ask) == 0:
+                target = min(signal_ask, book_ask) if first_order and not self.independent else book_ask
+                if cash_contracts(cash, target) == 0:
                     reason = (f"BTC exchange cash ${Decimal(cash) / MICROS:.2f} cannot cover "
-                              f"one contract at ${book_ask:.4f} plus estimated fees.")
-                elif budget < micros(book_ask):
+                              f"one contract at ${target:.4f} plus estimated fees.")
+                elif budget < micros(target):
                     reason = "Remaining order or daily budget cannot cover one contract."
                 else:
-                    price = buy_limit(book_ask, self.flex_cents, Decimal(budget) / MICROS, cash)
-                    if price is not None:
+                    ceiling = Decimal(budget) / MICROS
+                    if self.independent:
+                        ceiling = min(ceiling, number(forecast)-Decimal(".00000001"))
+                    elif first_order:
+                        ceiling = min(ceiling, signal_ask)
+                    price = buy_limit(target, self.flex_cents if first_order else 0, ceiling, cash)
+                    if price is None:
+                        quote_issue = "Latest ask exceeds the independent forecast or available budget."
+                    else:
                         count = min(order["n"], depth, budget // micros(price), cash_contracts(cash, price))
             state = "unconfirmed"
             if reason:
                 state = "skipped"
             elif limited:
                 state = "rate_limited"
-                reason = limited + ". No order sent. Will recheck the same paper entry while the market is open."
+                reason = limited + ". No order sent. Will recheck the market while the market is open."
             elif quote_issue:
                 state = "quote_missed"
             # Commit before sending. Only the winning worker may transmit this attempt,
             # even if the response is lost or the process dies immediately afterward.
             inserted = c.execute("""INSERT OR IGNORE INTO live_orders
-                (ticker,attempt,account_id,signal_price,client_id,opened,side,price,requested,reserved,state,details,entry_forecast)
-                VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?)""",
+                (ticker,attempt,account_id,signal_price,client_id,opened,side,price,requested,reserved,state,details,entry_forecast,baseline_forecast)
+                VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
                 (ticker, attempt, account, str(signal_ask), client_id, now, order["side"], str(price or book_ask or signal_ask),
-                 count, count * micros(price) if count else 0, state, reason or quote_issue, float(forecast) if forecast is not None else None))
+                 count, count * micros(price) if count else 0, state, reason or quote_issue, float(forecast) if forecast is not None else None, order.get("baseline")))
             if not count or inserted.rowcount != 1:
                 return
         # SQLite can block on commit. Recheck freshness immediately before transmission.
@@ -478,6 +495,17 @@ class Execution:
             c.execute("""UPDATE live_orders SET state=?,details=?,exchange_id=?,
                          reserved=CASE WHEN ?='rejected' THEN 0 ELSE reserved END
                          WHERE client_id=? AND state='unconfirmed'""", (state, detail, exchange_id, state, client_id))
+
+        if first_order and not self.independent and state == "confirming":
+            with db() as c:
+                row = c.execute("SELECT * FROM live_orders WHERE client_id=?", (client_id,)).fetchone()
+            try:
+                result = self.reconcile(db, row)
+            except READ_ERRORS:
+                return  # Normal polling will reconcile this attempt before any retry.
+            now = time.time()
+            if result == "unfilled" and now < close:
+                self.on_signal(db, account, ticker, close, now, dict(order, live_attempt=attempt + 1))
 
     def reconcile(self, db, row):
         if row["exchange_id"]:
@@ -529,6 +557,8 @@ class Execution:
                       (state, order["order_id"], str(n), micros(principal), micros(fees),
                        min(fill_times) if fill_times and len(fill_times) == len(seen) else None, row["client_id"]))
 
+        return state
+
     def refresh_display_balance(self):
         if self.api is not None and time.time() >= self.next_check:
             try:
@@ -562,7 +592,7 @@ class Execution:
         return dict(mode=self.mode, connection=self.connection, balance=self.balance, balance_at=self.balance_at,
                     balance_index=self.balance_index,
                     per_order=self.per_order, per_day=self.per_day, used=day_used(c, time.time()),
-                    max_attempts=None, flex_cents=self.flex_cents,
+                    independent=self.independent, max_attempts=None, flex_cents=self.flex_cents,
                     orders=[dict(r) for r in rows])
 
 
