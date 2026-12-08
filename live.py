@@ -220,6 +220,8 @@ def init(c):
         c.execute(f"""INSERT INTO live_orders ({fields},attempt,signal_price)
                       SELECT {fields},1,price FROM live_orders_legacy""")
         c.execute("DROP TABLE live_orders_legacy")
+    if "entry_forecast" not in {r[1] for r in c.execute("PRAGMA table_info(live_orders)")}:
+        c.execute("ALTER TABLE live_orders ADD COLUMN entry_forecast REAL")
     c.execute("CREATE INDEX IF NOT EXISTS live_orders_by_time ON live_orders(opened)")
 
 
@@ -440,10 +442,10 @@ class Execution:
             # Commit before sending. Only the winning worker may transmit this attempt,
             # even if the response is lost or the process dies immediately afterward.
             inserted = c.execute("""INSERT OR IGNORE INTO live_orders
-                (ticker,attempt,account_id,signal_price,client_id,opened,side,price,requested,reserved,state,details)
-                VALUES(?,?,?,?,?,?,?,?,?,?,?,?)""",
+                (ticker,attempt,account_id,signal_price,client_id,opened,side,price,requested,reserved,state,details,entry_forecast)
+                VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?)""",
                 (ticker, attempt, account, str(signal_ask), client_id, now, order["side"], str(price or book_ask or signal_ask),
-                 count, count * micros(price) if count else 0, state, reason or quote_issue))
+                 count, count * micros(price) if count else 0, state, reason or quote_issue, float(confidence)))
             if not count or inserted.rowcount != 1:
                 return
         # SQLite can block on commit. Recheck freshness immediately before transmission.
@@ -540,13 +542,33 @@ class Execution:
                           (now, detail, detail, row["client_id"]))
 
     def snapshot(self, c):
-        rows = c.execute("""SELECT ticker, attempt, signal_price, side, opened, state, details, price, requested, filled,
-                                   principal, fees, exchange_id, client_id FROM live_orders ORDER BY opened DESC LIMIT 50""")
+        rows = c.execute("""SELECT l.*, (SELECT o.result FROM observations o
+                    WHERE o.ticker=l.ticker AND o.result IN ('YES','NO')
+                    ORDER BY o.settled DESC LIMIT 1) AS outcome
+                    FROM live_orders l ORDER BY l.opened DESC""")
+        orders, trades = [], []
+        for row in rows:
+            r = dict(row)
+            r['net_pnl'] = None
+            r['average_price'] = None
+            if r['filled'] is not None and number(r['filled']) > 0 and r['principal'] is not None:
+                n = number(r['filled'])
+                r['average_price'] = float(Decimal(r['principal']) / MICROS / n)
+                if r['outcome'] and r['fees'] is not None:
+                    payout = n * MICROS if r['side'] == r['outcome'] else 0
+                    r['net_pnl'] = int(payout - r['principal'] - r['fees'])
+                trades.append(r)
+            if len(orders) < 50:
+                orders.append(r)
+        settled = [r for r in trades if r['net_pnl'] is not None]
+        wins = sum(r['side'] == r['outcome'] for r in settled)
+        performance = dict(net=sum(r['net_pnl'] for r in settled), settled=len(settled),
+                           pending=len(trades)-len(settled), wins=wins,
+                           rate=round(100*wins/len(settled),1) if settled else None)
         return dict(mode=self.mode, connection=self.connection, balance=self.balance, balance_at=self.balance_at,
-                    balance_index=self.balance_index,
-                    per_order=self.per_order, per_day=self.per_day, used=day_used(c, time.time()),
-                    max_attempts=MAX_ATTEMPTS, flex_cents=self.flex_cents,
-                    orders=[dict(r) for r in rows])
+                    balance_index=self.balance_index, per_order=self.per_order, per_day=self.per_day,
+                    used=day_used(c, time.time()), max_attempts=MAX_ATTEMPTS, flex_cents=self.flex_cents,
+                    orders=orders, trades=trades[:100], performance=performance)
 
 
 execution = Execution()
