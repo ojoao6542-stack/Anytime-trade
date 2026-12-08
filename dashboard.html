@@ -24,7 +24,7 @@
 <p id="chart"></p><small id="moves"></small></section>
 <section><h2>Paper account performance</h2><div class="plotbox"><strong class="chartvalue" id="eqvalue">—</strong><output id="eqlegend">Starting balance</output><svg id="eqplot" role="img" aria-label="Paper account balance by settled trade"></svg></div><small>Starts at $500. Paper P/L excludes fees and slippage.</small><p id="performance-details"></p></section>
 <section><h2>Open paper positions</h2><p id="exposure"></p><div id="positions"></div></section>
-<section><h2>Chart strategy</h2><p id="chartresults"></p><small>Paper entries use this bot’s chart direction and adjusted forecast.</small></section>
+<section><h2>Chart strategy</h2><p id="chartresults"></p><small>Paper strategy and live entry decisions are separate.</small></section>
 <section><h2>Forecast accuracy</h2><p id="forecast-progress"></p><p id="forecast-scores"></p><small>First valid forecast with 4:30–5:00 left. Lower Brier scores indicate better forecasts. Market uses the ask for the model’s favored side.</small><p><a href="/forecasts.csv">Download forecast history</a></p></section>
 <section><h2>Model and risk</h2><p id="learning"></p><p id="cap"></p><small id="review"></small></section>
 <section><small>All 15 minutes · Any contract price</small><p id="rule-results"></p><h2>Daily paper trades</h2><label>Entry date (New Orleans) <select id="trade-day"></select></label><p id="day-profit"></p><div class="scroll"><table><thead><tr><th>#</th><th>Opened</th><th>Side</th><th>Entry</th><th>Forecast</th><th>At risk</th><th>Result</th><th>P/L</th></tr></thead><tbody id="trades"></tbody></table></div><p id="empty"></p><a href="/trades.csv">Download trades, including archived accounts (CSV)</a></section>
@@ -128,9 +128,8 @@ function showExecution(x, enabled){
   el("exchange-funding").hidden=x.mode==="paper";
   el("live-budget").textContent=x.mode==="live"?"Max per order "+cash(x.per_order)+" · UTC daily spend cap "+cash(x.per_day)+
     " · Used or reserved today "+cash(x.used)+". Caps cover contract cost. Kalshi fees are additional.":"";
-  const pricing=x.paper_price_allowance_cents==null?"Live price cap unavailable.":"Live price cap: original paper entry + "+x.paper_price_allowance_cents+"¢. Each attempt checks the current chart direction and forecast against the buy limit plus estimated fees.";
-  const retries=x.max_attempts==null?"No attempt limit. Retries eligible misses until the market closes or any contracts fill.":"Up to "+x.max_attempts+" attempts per market.";
-  el("live-controls").textContent=x.mode==="live"?(enabled?pricing+" "+retries:"Real-money entries paused.") :
+  const pricing="Independent chart signals · minimum 60% forecast · live ask must be below forecast (before fees).";
+  el("live-controls").textContent=x.mode==="live"?(enabled?pricing+" No fixed retry limit; each attempt requires a fresh independent signal.":"Real-money entries paused.") :
     x.mode==="check"?"Balance checks and order-history reads only.":"";
   el("live-empty").textContent=x.orders.length?"":"No real-money orders recorded.";
   rows("live-orders",x.orders.map(o=>[new Date(o.opened*1000).toLocaleString(),o.ticker,o.attempt,o.side,
