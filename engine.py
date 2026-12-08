@@ -1,4 +1,3 @@
-import chart_live
 import confidence
 import live
 from decimal import Decimal, ROUND_CEILING
@@ -77,10 +76,6 @@ def init():
             snap TEXT, actual TEXT, result TEXT, settled REAL, pnl REAL, epoch INTEGER,
             UNIQUE(account,ticker))""")
         c.execute("CREATE TABLE IF NOT EXISTS chart_cache(id INTEGER PRIMARY KEY, end INTEGER, forecast TEXT)")
-        if "settlement_value" not in {r[1] for r in c.execute("PRAGMA table_info(observations)")}:
-            c.execute("ALTER TABLE observations ADD COLUMN settlement_value REAL")
-        c.execute("CREATE INDEX IF NOT EXISTS observations_market ON observations(ticker)")
-        chart_live.init(c)
         live.init(c)
         confidence.init(c)
         forecast_test.init(c)
@@ -240,27 +235,6 @@ def record(aid, m, close, spot, now, chart, *, quote_requested=None):
         if aid != current["id"] or not current["enabled"]:
             return
         signal = record_account(c, current, m, close, spot, now, chart)
-    if live.execution.mode == "live" and live.execution.independent:
-        with db(True) as c:
-            current = account(c)
-            if aid != current["id"] or not current["enabled"]:
-                return
-            signal = None
-            q = quotes(m)
-            if "open_time" in m and now < stamp(m["open_time"]):
-                return
-            pair = chart_live.predict(c, aid, m, close, now, spot, chart, json.loads(current["model"])["active"], q)
-            if pair:
-                baseline, yes = pair
-                side = "YES" if yes >= .5 else "NO"
-                chosen = max(yes, 1-yes)
-                price, depth = q[side]
-                attempt = live.next_attempt(c, m["ticker"], aid, side, now, independent=True)
-                if attempt and chosen >= chart_live.MIN_PROBABILITY and chosen > price and depth >= 1:
-                    units = min(depth, live.execution.per_order // live.micros(price))
-                    if units:
-                        signal = dict(side=side, price=price, n=units, confidence=chosen,
-                                      baseline=baseline if side=="YES" else 1-baseline, live_attempt=attempt)
     if signal:
         sampled = now if quote_requested is None else quote_requested
         live.execution.on_signal(db, aid, m["ticker"], close, sampled, signal)
@@ -288,13 +262,25 @@ def record_account(c, a, m, close, spot, now, chart):
                          (aid,m["ticker"])).fetchone()
     locked = existing is not None and existing["locked"]
     if locked:
-        if live.execution.independent or live.execution.mode != "live" or not existing["actual"] or existing["result"] is not None:
+        if live.execution.mode != "live" or not existing["actual"] or existing["result"] is not None:
             return
         prior_paper = json.loads(existing["actual"])
         attempt = live.next_attempt(c, m["ticker"], aid, prior_paper["side"], now)
         if attempt is None or attempt == 1:
             return
-        return dict(prior_paper, live_attempt=attempt)
+        # Re-evaluate the original side without writing a second learning sample.
+        adjusted = None
+        strike = float(m["floor_strike"])
+        if (spot is not None and math.isfinite(spot) and spot > 0 and math.isfinite(strike)
+                and strike > 0 and chart and chart["end"] == int(now // 300) * 300):
+            pred = chart_signal(chart, spot, strike, remaining)
+            if pred and chart_side(chart, spot, strike, remaining) == prior_paper["side"]:
+                base, features = pred
+                yes = probability(base, json.loads(a["model"])["active"], features)
+                raw = yes if prior_paper["side"] == "YES" else 1 - yes
+                policy = c.execute("SELECT active FROM confidence_policy WHERE book=?", (str(aid),)).fetchone()
+                adjusted = confidence.adjusted(raw, policy[0] if policy else 1.)
+        return dict(prior_paper, live_attempt=attempt, live_probability=adjusted)
     model = json.loads(a["model"])
     q = quotes(m)
     strike = float(m["floor_strike"])
@@ -389,7 +375,7 @@ def settle(aid, oid, result, value, now):
             payout = order["n"] * (value if order["side"]=="YES" else 1-value)
         pnl = round(payout-order["paid"],6) if order else None
         confidence.finish(c, aid, r["ticker"], result, now)
-        c.execute("UPDATE observations SET settled=?,result=?,pnl=?,settlement_value=? WHERE id=?",(now,result,pnl,value,oid))
+        c.execute("UPDATE observations SET settled=?,result=?,pnl=? WHERE id=?",(now,result,pnl,oid))
         if a["rule"] != ENTRY_RULE:
             # Settle any pre-upgrade fill against its retired ledger only.
             c.execute("UPDATE anytime_accounts SET cash=cash+? WHERE id=?", (payout, aid))
@@ -460,8 +446,6 @@ def scan_markets():
         chart = load_chart(now)
     except (OSError, ValueError, KeyError):
         chart = None
-    if live.execution.mode == "live" and live.execution.independent and spot is not None:
-        chart_live.feed.tick(tick_time, spot, price_source(), time.time())
     quote_requested = time.time()
     markets = market_feed(quote_requested)
     if markets:
@@ -476,8 +460,6 @@ def scan_markets():
 
 
 def worker(stop):
-    if live.execution.mode == "live" and live.execution.independent:
-        chart_live.feed.start(stop, get, COINBASE.rsplit("/",1)[0]+"/candles")
     backoff = 30
     while not stop.is_set():
         try:
