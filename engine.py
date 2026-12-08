@@ -1,5 +1,6 @@
 import confidence
 import live
+from strategy import required_edge
 from decimal import Decimal, ROUND_CEILING
 import base64
 import forecast_test
@@ -76,9 +77,6 @@ def init():
             snap TEXT, actual TEXT, result TEXT, settled REAL, pnl REAL, epoch INTEGER,
             UNIQUE(account,ticker))""")
         c.execute("CREATE TABLE IF NOT EXISTS chart_cache(id INTEGER PRIMARY KEY, end INTEGER, forecast TEXT)")
-        if "settlement_value" not in {r[1] for r in c.execute("PRAGMA table_info(observations)")}:
-            c.execute("ALTER TABLE observations ADD COLUMN settlement_value REAL")
-        c.execute("CREATE INDEX IF NOT EXISTS observations_market ON observations(ticker)")
         live.init(c)
         confidence.init(c)
         forecast_test.init(c)
@@ -200,12 +198,13 @@ def complete_quotes(m):
         return m
     data = get(API + "/markets/" + quote(m["ticker"], safe="") + "/orderbook?depth=1")
     try:
-        book = live.orderbook_quotes(data)
-        yes_ask, yes_depth = book["YES"]
-        no_ask, no_depth = book["NO"]
-        return dict(m, yes_ask_dollars=float(yes_ask), no_ask_dollars=float(no_ask),
-                    no_ask_size_fp=no_depth, yes_bid_size_fp=no_depth, yes_ask_size_fp=yes_depth)
-    except (IndexError, KeyError, TypeError, ValueError, ArithmeticError):
+        book = data["orderbook_fp"]
+        yes_bid, yes_size = book["yes_dollars"][-1]
+        no_bid, no_size = book["no_dollars"][-1]
+        return dict(m, yes_ask_dollars=round(1-float(no_bid), 6),
+                    no_ask_dollars=round(1-float(yes_bid), 6),
+                    no_ask_size_fp=yes_size, yes_bid_size_fp=yes_size, yes_ask_size_fp=no_size)
+    except (IndexError, KeyError, TypeError, ValueError):
         return m
 
 
@@ -232,15 +231,14 @@ def sized_order(prob, quotes, target, available, allowed):
     return max(choices,key=lambda o:o["confidence"]-o["price"],default=None)
 
 
-def record(aid, m, close, spot, now, chart, *, quote_requested=None):
+def record(aid, m, close, spot, now, chart):
     with db(True) as c:
         current = account(c)
         if aid != current["id"] or not current["enabled"]:
             return
         signal = record_account(c, current, m, close, spot, now, chart)
     if signal:
-        sampled = now if quote_requested is None else quote_requested
-        live.execution.on_signal(db, aid, m["ticker"], close, sampled, signal)
+        live.execution.on_signal(db, aid, m["ticker"], close, now, signal)
 
 
 def record_account(c, a, m, close, spot, now, chart):
@@ -259,19 +257,13 @@ def record_account(c, a, m, close, spot, now, chart):
             base, features = pred
             model_yes = probability(base, json.loads(a["model"])["active"], features)
             forecast_test.capture(c, aid, m["ticker"], now, q, model_yes, blend=True)
-    existing = c.execute("""SELECT actual, result, actual IS NOT NULL OR result IS NOT NULL OR
+    existing = c.execute("""SELECT actual IS NOT NULL OR result IS NOT NULL OR
                             json_extract(snap,'$.strategy') IS NOT 'chart' AS locked
                             FROM observations WHERE account=? AND ticker=?""",
                          (aid,m["ticker"])).fetchone()
     locked = existing is not None and existing["locked"]
     if locked:
-        if live.execution.mode != "live" or not existing["actual"] or existing["result"] is not None:
-            return
-        prior_paper = json.loads(existing["actual"])
-        attempt = live.next_attempt(c, m["ticker"], aid, prior_paper["side"], now)
-        if attempt is None or attempt == 1:
-            return
-        return dict(prior_paper, live_attempt=attempt)
+        return
     model = json.loads(a["model"])
     q = quotes(m)
     strike = float(m["floor_strike"])
@@ -314,7 +306,8 @@ def record_account(c, a, m, close, spot, now, chart):
     snap["reason"] = reason
     if actual:
         actual["entry_rule"] = a["rule"]
-        actual = confidence.screen(c, aid, m["ticker"], close, actual, actual["price"])
+    if actual:
+        actual = confidence.screen(c, aid, m["ticker"], close, actual, actual["price"] + required_edge(actual["price"]))
         if actual is None:
             reason = "Skipped after entry confidence adjustment"
             snap["reason"] = reason
@@ -366,7 +359,7 @@ def settle(aid, oid, result, value, now):
             payout = order["n"] * (value if order["side"]=="YES" else 1-value)
         pnl = round(payout-order["paid"],6) if order else None
         confidence.finish(c, aid, r["ticker"], result, now)
-        c.execute("UPDATE observations SET settled=?,result=?,pnl=?,settlement_value=? WHERE id=?",(now,result,pnl,value,oid))
+        c.execute("UPDATE observations SET settled=?,result=?,pnl=? WHERE id=?",(now,result,pnl,oid))
         if a["rule"] != ENTRY_RULE:
             # Settle any pre-upgrade fill against its retired ledger only.
             c.execute("UPDATE anytime_accounts SET cash=cash+? WHERE id=?", (payout, aid))
@@ -379,15 +372,7 @@ def settle(aid, oid, result, value, now):
 
 
 def cycle():
-    live.execution.poll(db, refresh_balance=False)
-    try:
-        scan_markets()
-    finally:
-        # A live entry already read the balance, so its scan needs no dashboard read.
-        live.execution.refresh_display_balance()
-
-
-def scan_markets():
+    live.execution.poll(db)
     now = time.time()
     with db(True) as c:
         a = account(c)
@@ -437,14 +422,13 @@ def scan_markets():
         chart = load_chart(now)
     except (OSError, ValueError, KeyError):
         chart = None
-    quote_requested = time.time()
-    markets = market_feed(quote_requested)
+    markets = market_feed(time.time())
     if markets:
         for close,m in markets:
             m = complete_quotes(m)
             sampled = time.time()
             fresh_spot = spot if spot is not None and -5 <= sampled - tick_time <= 45 else None
-            record(aid, m, close, fresh_spot, sampled, chart, quote_requested=quote_requested)
+            record(aid, m, close, fresh_spot, sampled, chart)
     else:
         with db(True) as c:
             note(c,aid,"Waiting for an open BTC market")

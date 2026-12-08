@@ -86,7 +86,7 @@ class PaperTest(unittest.TestCase):
 
     def test_side_specific_edge_without_a_69_percent_cutoff(self):
         quotes = {"YES": (.50, 100), "NO": (.50, 100)}
-        for side, exact, below in (("YES", .50, .4999), ("NO", .50, .5001)):
+        for side, exact, below in (("YES", .62, .6199), ("NO", .38, .3801)):
             self.assertIsNotNone(s.entry(exact, quotes, 20, allowed=(side,)))
             self.assertIsNone(s.entry(below, quotes, 20, allowed=(side,)))
 
@@ -145,11 +145,11 @@ class PaperTest(unittest.TestCase):
         def scan(now, chance):
             with patch.object(e, "chart_signal", return_value=(chance, [1,0,0,0,0])):
                 self.record(self.market, close, 100, now, self.chart(now))
-        scan(self.now, .49)  # Below the 50-cent ask.
+        scan(self.now, .61)  # Below the 12-cent gross edge requirement.
         self.assertEqual(app.snapshot()["cash"], 500)
-        scan(self.now + 10, .50)
+        scan(self.now + 10, .69)
         order = app.snapshot()["recent"][0]
-        self.assertAlmostEqual(order["probability"], order["risk"] / order["contracts"])
+        self.assertGreaterEqual(order["probability"] - order["risk"] / order["contracts"], .12)
         self.record(dict(self.market, ticker="KXBTC15M-LATE"), self.now+60,
                  100, self.now, self.chart(self.now))
         self.assertEqual(app.snapshot()["open_count"], 2)
@@ -247,8 +247,8 @@ class PaperTest(unittest.TestCase):
         def scan(seconds, probability):
             with patch.object(e,"chart_signal",return_value=(probability,[1,0,0,0,0])):
                 self.record(self.market,close,100,close-seconds,self.chart(close-seconds))
-        scan(890,.49)
-        scan(800,.49)
+        scan(890,.5)
+        scan(800,.5)
         self.assertEqual(app.snapshot()["open_count"],0)
         scan(700,.9)
         opened=app.snapshot()
@@ -307,7 +307,7 @@ class PaperTest(unittest.TestCase):
     def test_forward_windows(self):
         # A deliberately biased stream exercises retraining, promotion and risk
         # increases. It is not a market performance test.
-        with patch.object(e,"chart_signal",return_value=(.49,[1,0,0,0,0])):
+        with patch.object(e,"chart_signal",return_value=(.5,[1,0,0,0,0])):
             for i in range(190):
                 self.book(dict(self.market,ticker=f"KXBTC15M-{i}"))
                 y=int(i<150)
