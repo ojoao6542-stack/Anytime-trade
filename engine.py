@@ -1,6 +1,5 @@
 import confidence
 import live
-from strategy import required_edge
 from decimal import Decimal, ROUND_CEILING
 import base64
 import forecast_test
@@ -77,6 +76,9 @@ def init():
             snap TEXT, actual TEXT, result TEXT, settled REAL, pnl REAL, epoch INTEGER,
             UNIQUE(account,ticker))""")
         c.execute("CREATE TABLE IF NOT EXISTS chart_cache(id INTEGER PRIMARY KEY, end INTEGER, forecast TEXT)")
+        if "settlement_value" not in {r[1] for r in c.execute("PRAGMA table_info(observations)")}:
+            c.execute("ALTER TABLE observations ADD COLUMN settlement_value REAL")
+        c.execute("CREATE INDEX IF NOT EXISTS observations_market ON observations(ticker)")
         live.init(c)
         confidence.init(c)
         forecast_test.init(c)
@@ -262,7 +264,6 @@ def record_account(c, a, m, close, spot, now, chart):
                             FROM observations WHERE account=? AND ticker=?""",
                          (aid,m["ticker"])).fetchone()
     locked = existing is not None and existing["locked"]
-    prior_paper = None
     if locked:
         if live.execution.mode != "live" or not existing["actual"] or existing["result"] is not None:
             return
@@ -270,6 +271,7 @@ def record_account(c, a, m, close, spot, now, chart):
         attempt = live.next_attempt(c, m["ticker"], aid, prior_paper["side"], now)
         if attempt is None or attempt == 1:
             return
+        return dict(prior_paper, live_attempt=attempt)
     model = json.loads(a["model"])
     q = quotes(m)
     strike = float(m["floor_strike"])
@@ -294,18 +296,12 @@ def record_account(c, a, m, close, spot, now, chart):
         base, x = forecast
         snap.update(base=base, x=x)
         count, reserved = open_risk(c, aid)
-        # The same paper position already occupies a slot and has its risk reserved.
-        existing_cost = prior_paper["paid"] if prior_paper else 0
-        if prior_paper:
-            count -= 1
-        available = min(50, a["cash"] + existing_cost, DAILY + daily(c,aid,now) - reserved + existing_cost)
+        available = min(50, a["cash"], DAILY + daily(c,aid,now) - reserved)
         allowed = (side,) if side else ()
         for label, weights in (("active", model["active"]), ("rival", model["frozen"])):
             prob = probability(base, weights, x)
             snap[label] = prob
             snap[label+"_order"] = sized_order(prob,q,20,available,allowed) if count < MAX_POSITIONS else None
-        if prior_paper and side != prior_paper["side"]:
-            return
         if not allowed:
             reason = "Waiting for the chart direction to agree with the target"
         elif count >= MAX_POSITIONS or available < 20:
@@ -318,17 +314,12 @@ def record_account(c, a, m, close, spot, now, chart):
     snap["reason"] = reason
     if actual:
         actual["entry_rule"] = a["rule"]
-        actual = confidence.screen(c, aid, m["ticker"], close, actual, actual["price"] + required_edge(actual["price"]))
+        actual = confidence.screen(c, aid, m["ticker"], close, actual, actual["price"])
         if actual is None:
             reason = "Skipped after entry confidence adjustment"
             snap["reason"] = reason
-        elif not prior_paper:
+        else:
             confidence.filled(c, aid, m["ticker"], actual)
-    if prior_paper:
-        # A fresh live retry must never book or train on a second paper trade.
-        if actual:
-            actual["live_attempt"] = attempt
-        return actual
     encoded = json.dumps(actual) if actual else None
     c.execute("""INSERT INTO observations(account,ticker,opened,close,snap,actual,epoch)
                  VALUES(?,?,?,?,?,?,?)
@@ -375,7 +366,7 @@ def settle(aid, oid, result, value, now):
             payout = order["n"] * (value if order["side"]=="YES" else 1-value)
         pnl = round(payout-order["paid"],6) if order else None
         confidence.finish(c, aid, r["ticker"], result, now)
-        c.execute("UPDATE observations SET settled=?,result=?,pnl=? WHERE id=?",(now,result,pnl,oid))
+        c.execute("UPDATE observations SET settled=?,result=?,pnl=?,settlement_value=? WHERE id=?",(now,result,pnl,value,oid))
         if a["rule"] != ENTRY_RULE:
             # Settle any pre-upgrade fill against its retired ledger only.
             c.execute("UPDATE anytime_accounts SET cash=cash+? WHERE id=?", (payout, aid))
@@ -388,7 +379,15 @@ def settle(aid, oid, result, value, now):
 
 
 def cycle():
-    live.execution.poll(db)
+    live.execution.poll(db, refresh_balance=False)
+    try:
+        scan_markets()
+    finally:
+        # A live entry already read the balance, so its scan needs no dashboard read.
+        live.execution.refresh_display_balance()
+
+
+def scan_markets():
     now = time.time()
     with db(True) as c:
         a = account(c)

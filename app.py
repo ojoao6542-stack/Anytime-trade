@@ -12,6 +12,7 @@ from pathlib import Path
 from urllib.parse import parse_qs, urlsplit
 from http.cookies import SimpleCookie, CookieError
 from datetime import datetime, timezone
+from decimal import Decimal
 
 import engine
 import live
@@ -20,6 +21,40 @@ import forecast_test
 from strategy import BLOCK, MIN_TRAIN
 
 HTML = Path(__file__).with_name("dashboard.html").read_bytes()
+
+
+LIVE_HTML = Path(__file__).with_name("live_dashboard.html").read_bytes()
+
+
+def live_history(c):
+    rows = c.execute("""SELECT l.*, o.result, o.settlement_value, p.actual AS paper_trade FROM live_orders l
+                        LEFT JOIN observations o ON o.id = (SELECT obs.id FROM observations obs
+                            WHERE obs.ticker=l.ticker
+                            ORDER BY obs.result IS NOT NULL DESC, obs.id DESC LIMIT 1)
+                        LEFT JOIN observations p ON p.account=l.account_id AND p.ticker=l.ticker
+                        WHERE l.state IN ('partial','filled') AND CAST(l.filled AS REAL)>0
+                        ORDER BY coalesce(l.first_fill_time,l.opened) DESC, l.client_id""")
+    trades = []
+    for row in rows:
+        qty = Decimal(row["filled"])
+        cost = row["principal"]
+        fees = row["fees"]
+        result = row["result"]
+        yes_value = row["settlement_value"]
+        if result in ("YES", "NO"):
+            yes_value = int(result == "YES")
+        pnl = None
+        if yes_value is not None and cost is not None and fees is not None:
+            unit = Decimal(str(yes_value))
+            payout = qty * (unit if row["side"] == "YES" else 1-unit)
+            pnl = float(payout - Decimal(cost + fees) / live.MICROS)
+        paper = json.loads(row["paper_trade"]) if row["paper_trade"] else {}
+        paper_forecast = paper.get("confidence") if paper.get("side") == row["side"] else None
+        trades.append(dict(paper_forecast=paper_forecast, ticker=row["ticker"], side=row["side"], qty=float(qty),
+                           entry=float(Decimal(cost) / live.MICROS / qty) if cost is not None else None,
+                           forecast=row["entry_forecast"], fill_time=row["first_fill_time"],
+                           submitted=row["opened"], pnl=pnl, result=result, fees=fees))
+    return trades
 
 
 def utc(ts):
@@ -166,7 +201,7 @@ class Handler(BaseHTTPRequestHandler):
                 return True
         except (CookieError, KeyError, ValueError):
             pass
-        if self.command == "GET" and urlsplit(self.path).path in ("/", "/login"):
+        if self.command == "GET" and urlsplit(self.path).path in ("/", "/login", "/live"):
             self.reply(200, login_page(), "text/html; charset=utf-8")
         else:
             self.reply(401, b"Open the dashboard to sign in.")
@@ -180,6 +215,12 @@ class Handler(BaseHTTPRequestHandler):
             return
         if path in ("/", "/login"):
             return self.reply(200,HTML,"text/html; charset=utf-8")
+        if path=="/live":
+            return self.reply(200,LIVE_HTML,"text/html; charset=utf-8")
+        if path=="/live-trades.json":
+            with engine.db() as c:
+                history = live_history(c)
+            return self.reply(200,json.dumps(history,allow_nan=False).encode(),"application/json")
         if path=="/state":
             return self.reply(200,json.dumps(snapshot(),allow_nan=False).encode(),"application/json")
         if path=="/forecasts.csv":

@@ -4,7 +4,7 @@
 </style></head><body><main><nav><a href="/">← Bitcoin Anytime</a></nav><header><h1>Live trades</h1><small>BTC 15-minute markets · New Orleans time</small></header>
 <section class="summary" aria-label="Live results"><span class="label">Net settlement P/L</span><strong id="net">—</strong><small id="counts">Loading fills…</small><div><small>Based on bot fills held to settlement.</small></div></section>
 <section><div class="bar"><h2>Filled trades</h2><label>Entry date <select id="day"><option value="">All dates</option></select></label></div><p id="error" role="status"></p><div id="history"></div><div id="pager" class="pager" hidden><button id="prev">Previous</button><small id="page"></small><button id="next">Next</button></div></section>
-<section><h2>Forecast comparison</h2><small>First paired forecast per market in each period, including skipped trades. Lower Brier scores are better. Simulated net P/L assumes one contract at the displayed ask after estimated fees.</small><div id="comparison"></div></section></main><script>
+</main><script>
 const byId=id=>document.getElementById(id);
 const money=new Intl.NumberFormat("en-US",{style:"currency",currency:"USD"});
 const dayFmt=new Intl.DateTimeFormat("en-CA",{year:"numeric",month:"2-digit",day:"2-digit",timeZone:"America/Chicago"});
@@ -21,7 +21,7 @@ function card(t){
  top.append(name,node("strong",t.pnl!=null?amount(t.pnl):t.result?"P/L unavailable":"Awaiting settlement",tone(t.pnl)));
  const list=node("dl","","metrics");
  const forecast=t.forecast!=null?percent(t.forecast):t.paper_forecast!=null?percent(t.paper_forecast)+" (paper only)":"Not recorded";
- for(const [k,v] of [[t.fill_time==null?"Order submitted":"First fill",timeFmt.format(at(t))],["Average entry",cents(t.entry)],["Forecast · "+t.side,forecast],["Contracts filled",String(t.qty)],...(t.baseline!=null?[["Five-minute model",percent(t.baseline)]]:[])]){const cell=node("div","");cell.append(node("dt",k),node("dd",v));list.append(cell);}
+ for(const [k,v] of [[t.fill_time==null?"Order submitted":"First fill",timeFmt.format(at(t))],["Average entry",cents(t.entry)],["Forecast · "+t.side,forecast],["Contracts filled",String(t.qty)]]){const cell=node("div","");cell.append(node("dt",k),node("dd",v));list.append(cell);}
  box.append(top,list);return box;
 }
 let trades=[],page=0;
@@ -34,9 +34,6 @@ function render(){
  byId("pager").hidden=pages<2;byId("prev").disabled=!page;byId("next").disabled=page+1===pages;byId("page").textContent=(page+1)+" / "+pages;
 }
 byId("day").onchange=()=>{page=0;render()};byId("prev").onclick=()=>{page--;render()};byId("next").onclick=()=>{page++;render()};
-async function refresh(){try{const response=await fetch("/live-trades.json",{cache:"no-store"});if(!response.ok)throw Error();trades=await response.json();const select=byId("day"),previous=select.value,dates=[...new Set(trades.map(t=>dayFmt.format(at(t))))];select.replaceChildren(new Option("All dates",""),...dates.map(d=>new Option(d,d)));if(dates.includes(previous))select.value=previous;byId("error").textContent="";render();
-const scores=await fetch("/live-comparison.json",{cache:"no-store"});if(!scores.ok)throw Error();const groups=await scores.json();
-const display=Object.entries(groups).map(([phase,g])=>{const item=node("article","");item.append(node("strong",phase+" · "+g.n+" markets"));for(const [key,label] of [["baseline","Five-minute model"],["candidate","Independent live model"]]){const [loss,net]=g[key];item.append(node("div",label+" · Brier "+(loss/g.n).toFixed(3)+" · Simulated P/L "+amount(net)));}return item;});
-byId("comparison").replaceChildren(...(display.length?display:[node("p","Waiting for paired forecasts to settle.","muted")]));}catch{byId("error").textContent="Could not refresh live fills. Check your connection or sign in again.";}finally{setTimeout(refresh,10000);}}
+async function refresh(){try{const response=await fetch("/live-trades.json",{cache:"no-store"});if(!response.ok)throw Error();trades=await response.json();const select=byId("day"),previous=select.value,dates=[...new Set(trades.map(t=>dayFmt.format(at(t))))];select.replaceChildren(new Option("All dates",""),...dates.map(d=>new Option(d,d)));if(dates.includes(previous))select.value=previous;byId("error").textContent="";render();}catch{byId("error").textContent="Could not refresh live fills. Check your connection or sign in again.";}finally{setTimeout(refresh,10000);}}
 refresh();
 </script></body></html>
