@@ -6,7 +6,7 @@ import re
 import time
 import uuid
 from datetime import datetime
-from decimal import Decimal, InvalidOperation, ROUND_CEILING
+from decimal import Decimal, InvalidOperation
 from http.client import HTTPException
 from pathlib import Path
 from urllib.error import HTTPError
@@ -260,18 +260,18 @@ def next_attempt(c, ticker, account, side, sampled):
     return None
 
 
+def orderbook_ask(data, side):
+    levels = data["orderbook_fp"]["no_dollars" if side == "YES" else "yes_dollars"]
+    if not levels:
+        raise ValueError("Empty order book on the requested side")
+    bid, quantity = map(number, levels[-1])
+    if not 0 < bid < 1 or bid != bid.quantize(Decimal(".0001")) or quantity <= 0:
+        raise ValueError("Invalid order book level")
+    return 1 - bid, int(quantity)
+
+
 def orderbook_quotes(data):
-    book = data["orderbook_fp"]
-    quotes = {}
-    for side, bids in (("YES", book["no_dollars"]), ("NO", book["yes_dollars"])):
-        if not bids:
-            raise ValueError("Empty order book")
-        bid, quantity = bids[-1]
-        bid, quantity = number(bid), number(quantity)
-        if not 0 < bid < 1 or bid != bid.quantize(Decimal(".0001")) or quantity <= 0:
-            raise ValueError("Invalid order book level")
-        quotes[side] = (1 - bid, int(quantity))
-    return quotes
+    return {side: orderbook_ask(data, side) for side in ("YES", "NO")}
 
 
 def cash_contracts(cash, price):
@@ -362,8 +362,6 @@ class Execution:
         if not ticker.startswith("KXBTC15M-") or order["side"] not in ("YES", "NO"):
             return
         attempt = order.get("live_attempt", 1)
-        # The first signal has just passed paper's chart and calibration checks.
-        forecast = order.get("confidence") if attempt == 1 else order.get("live_probability")
         with db() as c:
             if attempt != next_attempt(c, ticker, account, order["side"], sampled):
                 return
@@ -378,6 +376,7 @@ class Execution:
                 if original["side"] != order["side"]:
                     return
                 order = original
+        forecast = order.get("confidence")
         signal_ask = number(order["price"])
         if not 0 < signal_ask < 1 or signal_ask != signal_ask.quantize(Decimal(".0001")):
             return
@@ -406,12 +405,9 @@ class Execution:
         if not reason and not limited:
             try:
                 path = "/markets/" + quote(ticker, safe="") + "/orderbook"
-                book = orderbook_quotes(self.api.call("GET", path, query={"depth": 1}))
-                book_ask, depth = book[order["side"]]
-                spread = book["YES"][0] + book["NO"][0] - 1
-                if not 0 <= spread <= Decimal(".10"):
-                    quote_issue = "Live spread outside the strategy range."
-                elif depth < 1:
+                book = self.api.call("GET", path, query={"depth": 1})
+                book_ask, depth = orderbook_ask(book, order["side"])
+                if depth < 1:
                     quote_issue = "Less than one contract available at the live ask."
             except READ_ERRORS as exc:
                 if isinstance(exc, APIError) and exc.status == 429:
@@ -442,16 +438,6 @@ class Execution:
                     price = buy_limit(book_ask, self.flex_cents, Decimal(budget) / MICROS, cash)
                     if price is not None:
                         count = min(order["n"], depth, budget // micros(price), cash_contracts(cash, price))
-                        estimated_fee = (BTC_TAKER_RATE * count * price * (1 - price)).quantize(
-                            Decimal(".01"), rounding=ROUND_CEILING)
-                        if forecast is None:
-                            quote_issue = "Current chart unavailable or no longer supports the original side."
-                        elif not (0 < number(forecast) <= 1 and
-                                  number(forecast) * count > price * count + estimated_fee):
-                            quote_issue = (f"Updated {order['side']} forecast {number(forecast):.1%} "
-                                           f"does not cover the ${price:.4f} buy limit plus estimated fees.")
-                        if quote_issue:
-                            count = 0
             state = "unconfirmed"
             if reason:
                 state = "skipped"

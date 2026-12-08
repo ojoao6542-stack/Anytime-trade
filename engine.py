@@ -271,19 +271,7 @@ def record_account(c, a, m, close, spot, now, chart):
         attempt = live.next_attempt(c, m["ticker"], aid, prior_paper["side"], now)
         if attempt is None or attempt == 1:
             return
-        # Re-evaluate the original side without writing a second learning sample.
-        adjusted = None
-        strike = float(m["floor_strike"])
-        if (spot is not None and math.isfinite(spot) and spot > 0 and math.isfinite(strike)
-                and strike > 0 and chart and chart["end"] == int(now // 300) * 300):
-            pred = chart_signal(chart, spot, strike, remaining)
-            if pred and chart_side(chart, spot, strike, remaining) == prior_paper["side"]:
-                base, features = pred
-                yes = probability(base, json.loads(a["model"])["active"], features)
-                raw = yes if prior_paper["side"] == "YES" else 1 - yes
-                policy = c.execute("SELECT active FROM confidence_policy WHERE book=?", (str(aid),)).fetchone()
-                adjusted = confidence.adjusted(raw, policy[0] if policy else 1.)
-        return dict(prior_paper, live_attempt=attempt, live_probability=adjusted)
+        return dict(prior_paper, live_attempt=attempt)
     model = json.loads(a["model"])
     q = quotes(m)
     strike = float(m["floor_strike"])

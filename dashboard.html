@@ -128,7 +128,7 @@ function showExecution(x, enabled){
   el("exchange-funding").hidden=x.mode==="paper";
   el("live-budget").textContent=x.mode==="live"?"Max per order "+cash(x.per_order)+" · UTC daily spend cap "+cash(x.per_day)+
     " · Used or reserved today "+cash(x.used)+". Caps cover contract cost. Kalshi fees are additional.":"";
-  const pricing="Live prices follow the current Kalshi ask. Each attempt checks the current chart direction and forecast against the buy limit plus estimated fees.";
+  const pricing="Live mirrors new paper entries immediately on the same side at the current Kalshi ask.";
   const retries=x.max_attempts==null?"No attempt limit. Retries eligible misses until the market closes or any contracts fill.":"Up to "+x.max_attempts+" attempts per market.";
   el("live-controls").textContent=x.mode==="live"?(enabled?pricing+" "+retries:"Real-money entries paused.") :
     x.mode==="check"?"Balance checks and order-history reads only.":"";
