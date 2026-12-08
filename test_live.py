@@ -98,7 +98,7 @@ class LiveOrdersTest(unittest.TestCase):
                                  {"side": side, "price": 0.4, "n": 40, "confidence": .52})
 
     def orders(self):
-        return {o["ticker"]: o for o in app.snapshot()["execution"]["orders"]}
+        return {o["ticker"]: o for o in reversed(app.snapshot()["execution"]["orders"])}
 
     def test_yes_no_caps_and_concurrent_duplicates(self):
         with ThreadPoolExecutor(3) as pool:
@@ -320,7 +320,7 @@ class LiveOrdersTest(unittest.TestCase):
         self.assertEqual(len(self.api.posts), 1)
         clock.return_value += 15
         self.market.update(no_ask_dollars=".36", yes_ask_dollars=".65", no_ask_size_fp="1")
-        self.chart["direction"] = "UP"  # The recorded NO entry controls the retry.
+        self.chart["direction"] = "DOWN"  # The current chart still supports the paper side.
         self.api.set_asks(self.market["ticker"], ".62", ".39")
         engine.init()  # Resume the open market on the same database.
         with ThreadPoolExecutor(2) as pool:
@@ -341,20 +341,23 @@ class LiveOrdersTest(unittest.TestCase):
         self.assertEqual(last["execution"]["used"], 680000)
         self.assertEqual((last["open_count"], last["cash"], last["recent"]), (1, first["cash"], first["recent"]))
 
-    def test_worker_stops_at_three_even_after_restart(self):
+    def test_worker_retries_past_three_and_stops_at_market_close(self):
         clock = self.retry_market()
-        for attempt in (1, 2, 3):
+        close = time.time() + 240
+        for attempt in range(1, 8):
+            if attempt == 4:
+                engine.init()
             engine.cycle()
             self.assertEqual(len(self.api.posts), attempt)
             self.confirm_last()
             clock.return_value += 15
-        engine.init()
-        engine.cycle()
+        clock.return_value = close
+        engine.record(1, self.market, close, 100, time.time(), self.chart)
         rows = app.snapshot()["execution"]["orders"]
-        self.assertEqual([r["attempt"] for r in rows], [3,2,1])
-        self.assertEqual(len({r["client_id"] for r in rows}), 3)
+        self.assertEqual([r["attempt"] for r in rows], list(range(7, 0, -1)))
+        self.assertEqual(len({r["client_id"] for r in rows}), 7)
         self.assertEqual(app.snapshot()["execution"]["used"], 0)
-        self.assertEqual(len(self.api.posts), 3)
+        self.assertEqual(len(self.api.posts), 7)
 
     def test_retry_waits_for_confirmation_and_rechecks_live_limits(self):
         clock = self.retry_market()
@@ -419,6 +422,28 @@ class LiveOrdersTest(unittest.TestCase):
         self.assertEqual(self.orders()[self.market["ticker"]]["state"], "unconfirmed")
         self.assertEqual(len(self.api.posts), 1)
 
+    def test_repeated_rate_limits_resume_without_creating_duplicate_orders(self):
+        clock = self.retry_market()
+        ticker = self.market["ticker"]
+        real_call = self.api.call
+        def limited(method, path, **kwargs):
+            if path == "/portfolio/balance":
+                raise live.APIError(429, path)
+            return real_call(method, path, **kwargs)
+
+        with patch.object(self.api, "call", side_effect=limited):
+            for attempt, delay in enumerate((10, 20, 40, 60, 60), 1):
+                engine.cycle()
+                self.assertEqual(self.orders()[ticker]["attempt"], attempt)
+                clock.return_value += delay - 1
+                engine.cycle()
+                self.assertEqual(self.orders()[ticker]["attempt"], attempt)
+                clock.return_value += 1
+        self.assertFalse(self.api.posts)
+        engine.cycle()
+        self.assertEqual(self.orders()[ticker]["attempt"], 6)
+        self.assertEqual(len(self.api.posts), 1)
+
     def test_legacy_orders_keep_identity_reservations_and_do_not_replay(self):
         with engine.db(True) as c:
             c.execute("DROP TABLE live_orders")
@@ -440,14 +465,17 @@ class LiveOrdersTest(unittest.TestCase):
         self.assertEqual(app.snapshot()["execution"]["used"], 660000)
 
     def test_flexible_limit_respects_budget_fees_and_fractional_prices(self):
-        def limit(ask, flex=2, affordable="1", cash=1_000_000):
-            return live.buy_limit(Decimal(ask), flex, Decimal(affordable), cash)
+        def limit(ask, flex=2, affordable="1", cash=1_000_000, paper=None):
+            return live.buy_limit(Decimal(ask), flex, Decimal(affordable), cash, paper_price=Decimal(paper or ask))
         self.assertEqual(limit(".33"), Decimal(".35"))
         self.assertEqual(limit(".362", flex=0), Decimal(".362"))
         self.assertEqual(limit(".36", affordable=".37"), Decimal(".37"))
         self.assertEqual(limit(".36", cash=380_000), Decimal(".36"))
         self.assertEqual(limit(".90"), Decimal(".92"))
         self.assertEqual(limit(".99", flex=10), Decimal(".99"))
+        self.assertEqual(limit(".61", flex=99, paper=".52"), Decimal(".62"))
+        self.assertEqual(limit(".6225", flex=99, paper=".5225"), Decimal(".6225"))
+        self.assertIsNone(limit(".6226", flex=0, paper=".5225"))
 
     def test_fresh_yes_ask_and_depth_before_submit(self):
         ticker = "KXBTC15M-A"
@@ -486,46 +514,70 @@ class LiveOrdersTest(unittest.TestCase):
         engine.cycle()
         self.assertEqual(self.api.posts[0]["price"], "0.6100")
 
-    def test_retry_uses_paper_side_even_when_live_ask_exceeds_forecast(self):
+    def test_drop_requires_new_forecast_and_current_direction_without_changing_paper(self):
         clock = self.retry_market()
         ticker = self.market["ticker"]
-        with patch.object(engine, "chart_signal", return_value=(.55, [1,0,0,0,0])):
-            engine.cycle()  # NO has a 45% forecast at a 33-cent ask.
-            self.assertEqual(len(self.api.posts), 1)
-            self.confirm_last()
-            clock.return_value += 15
-            self.api.set_asks(ticker, ".41", ".60")
+        self.market.update(no_ask_dollars=".52", yes_ask_dollars=".49")
+        self.api.set_asks(ticker, ".19", ".82")
+        with patch.object(engine, "chart_signal", return_value=(.40, [1,0,0,0,0])):
             engine.cycle()
-            self.assertEqual(len(self.api.posts), 2)
-            self.assertEqual((self.api.posts[-1]["side"], self.api.posts[-1]["price"]), ("ask", "0.4000"))
-            latest = app.snapshot()["execution"]["orders"][0]
-            self.assertEqual((latest["ticker"], latest["attempt"], latest["price"]), (ticker, 2, "0.60"))
-            self.assertEqual(app.snapshot()["open_count"], 1)
+        def paper_records():
+            with engine.db() as c:
+                return tuple(tuple(tuple(row) for row in c.execute("SELECT * FROM " + table))
+                             for table in ("observations", "confidence_samples", "confidence_policy"))
+        original = paper_records()
+        self.assertEqual(app.snapshot()["open_count"], 1)
+        self.api.set_asks(ticker, ".79", ".22")
+        for direction, yes, reason in (("DOWN", .85, "15.0%"),
+                                       ("UP", .40, "chart"),
+                                       ("DOWN", .78, "estimated fees")):
+            clock.return_value += 10
+            self.chart["direction"] = direction
+            with patch.object(engine, "chart_signal", return_value=(yes, [1,0,0,0,0])):
+                engine.cycle()
+            self.assertFalse(self.api.posts)
+            self.assertIn(reason, self.orders()[ticker]["details"])
+            self.assertEqual(paper_records(), original)
+            self.assertEqual(app.snapshot()["execution"]["used"], 0)
+        clock.return_value += 10
+        with patch.object(engine, "chart_signal", return_value=(.60, [1,0,0,0,0])):
+            engine.cycle()
+        self.assertEqual([(p["side"], p["price"]) for p in self.api.posts], [("ask", "0.7800")])
+        self.assertEqual(paper_records(), original)
 
-    def test_75_cent_no_ask_requires_87_percent_from_scan_to_live(self):
+    def test_paper_accepts_break_even_while_live_waits_for_fee_coverage(self):
         self.retry_market()
         self.market.update(no_ask_dollars=".75", yes_ask_dollars=".26")
         self.api.set_asks(self.market["ticker"], ".26", ".75")
+        with patch.object(engine, "chart_signal", return_value=(.251, [1,0,0,0,0])):
+            engine.cycle()
+        self.assertEqual(app.snapshot()["open_count"], 0)
         with patch.object(engine, "chart_signal", return_value=(.25, [1,0,0,0,0])):
             engine.cycle()
+        self.assertEqual(app.snapshot()["open_count"], 1)
         self.assertFalse(self.api.posts)
-        self.assertEqual(app.snapshot()["open_count"], 0)
-        with patch.object(engine, "chart_signal", return_value=(.13, [1,0,0,0,0])):
-            engine.cycle()
-        self.assertEqual(len(self.api.posts), 1)
-        self.assertEqual(self.orders()[self.market["ticker"]]["price"], "0.75")
-        self.assertEqual(self.api.posts[0]["side"], "ask")
+        self.assertIn("estimated fees", self.orders()[self.market["ticker"]]["details"])
 
-    def test_initial_live_order_follows_paper_even_above_its_forecast(self):
-        self.retry_market()
+    def test_fourth_try_buys_at_original_paper_price_plus_ten_cents(self):
+        clock = self.retry_market()
         ticker = self.market["ticker"]
-        self.api.set_asks(ticker, ".21", ".80")
-        self.execution.flex_cents = 2
-        with patch.object(engine, "chart_signal", return_value=(.55, [1,0,0,0,0])):
-            engine.cycle()  # Paper buys NO at 33 cents with a 45% forecast.
+        self.market.update(no_ask_dollars=".52", yes_ask_dollars=".49")
+        self.execution.flex_cents = 99
+        with patch.object(engine, "chart_signal", return_value=(.46, [1,0,0,0,0])):
+            for yes, no in ((".19", ".82"), (".38", ".63"), (".39", ".6201")):
+                self.api.set_asks(ticker, yes, no)
+                engine.cycle()
+                self.assertFalse(self.api.posts)
+                self.assertEqual(self.orders()[ticker]["state"], "quote_missed")
+                self.assertEqual(app.snapshot()["execution"]["used"], 0)
+                clock.return_value += 10
+                self.market.update(no_ask_dollars=".82", yes_ask_dollars=".19")
+        engine.init()
+        self.api.set_asks(ticker, ".39", ".62")
+        engine.cycle()
         row = self.orders()[ticker]
-        self.assertEqual((row["signal_price"], row["price"], row["side"]), ("0.33", "0.82", "NO"))
-        self.assertEqual((self.api.posts[0]["price"], self.api.posts[0]["count"]), ("0.1800", "3.00"))
+        self.assertEqual((row["signal_price"], row["price"], row["attempt"]), ("0.52", "0.62", 4))
+        self.assertEqual([(p["side"], p["price"]) for p in self.api.posts], [("ask", "0.3800")])
 
 
 class SigningTest(unittest.TestCase):

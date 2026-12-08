@@ -5,21 +5,20 @@ import os
 import re
 import time
 import uuid
-from decimal import Decimal, InvalidOperation
+from decimal import Decimal, InvalidOperation, ROUND_CEILING
 from http.client import HTTPException
 from pathlib import Path
 from urllib.error import HTTPError
 from urllib.parse import quote, urlencode
 from urllib.request import HTTPRedirectHandler, Request, build_opener
 
-
 API_ROOT = "https://external-api.kalshi.com"
 API_PATH = "/trade-api/v2"
 MICROS = 1_000_000
 FRESH_SECONDS = 12
-MAX_ATTEMPTS = None
 RETRY_INTERVAL = 10
-DEFAULT_FLEX_CENTS = 10
+DEFAULT_FLEX_CENTS = 0
+PAPER_PRICE_ALLOWANCE = Decimal("0.10")
 # Standard KXBTC15M taker fee estimate, applied only when sizing against cash.
 BTC_TAKER_RATE = Decimal("0.07")
 
@@ -220,8 +219,6 @@ def init(c):
         c.execute(f"""INSERT INTO live_orders ({fields},attempt,signal_price)
                       SELECT {fields},1,price FROM live_orders_legacy""")
         c.execute("DROP TABLE live_orders_legacy")
-    if "entry_forecast" not in {r[1] for r in c.execute("PRAGMA table_info(live_orders)")}:
-        c.execute("ALTER TABLE live_orders ADD COLUMN entry_forecast REAL")
     c.execute("CREATE INDEX IF NOT EXISTS live_orders_by_time ON live_orders(opened)")
 
 
@@ -243,11 +240,19 @@ def next_attempt(c, ticker, account, side, sampled):
                         WHERE ticker=? ORDER BY attempt DESC LIMIT 1""", (ticker,)).fetchone()
     if last is None:
         return 1
-    if (last["state"] in ("unfilled", "quote_missed", "rate_limited") and last["account_id"] == account 
-            ):
-        delay = RETRY_INTERVAL * 2 ** min(3, last["attempt"] - 1) if last["state"] == "rate_limited" else RETRY_INTERVAL
-        if sampled >= last["opened"] + delay:
-            return last["attempt"] + 1
+    if last["account_id"] != account or last["side"] != side or last["state"] not in ("unfilled", "quote_missed", "rate_limited"):
+        return None
+    delay = RETRY_INTERVAL
+    if last["state"] == "rate_limited":
+        # Look back only far enough to reach the one-minute backoff.
+        previous = c.execute("""SELECT state FROM live_orders WHERE ticker=? AND attempt<?
+                                ORDER BY attempt DESC LIMIT 3""", (ticker, last["attempt"]))
+        for row in previous:
+            if row["state"] != "rate_limited":
+                break
+            delay = min(60, delay * 2)
+    if sampled >= last["opened"] + delay:
+        return last["attempt"] + 1
     return None
 
 
@@ -272,19 +277,16 @@ def cash_contracts(cash, price):
     return int(cash_dollars // unit_cost)
 
 
-def buy_limit(ask, confidence, flex_cents, affordable, cash=None):
-    ceiling = min(ask + Decimal(flex_cents) / 100, affordable)
-
-    def qualifies(price):
-        return round(confidence, 12) >= float(price) and (cash is None or cash_contracts(cash, price) >= 1)
-
-    if ask > ceiling or not qualifies(ask):
+def buy_limit(ask, flex_cents, affordable, cash, *, paper_price):
+    # The caller has already checked that the quoted ask is affordable.
+    ceiling = min(paper_price + PAPER_PRICE_ALLOWANCE, ask + Decimal(flex_cents) / 100, affordable)
+    if ask > ceiling:
         return None
     # Whole-cent prices are valid across the supported tick schedules. A valid
     # displayed fractional-cent ask can also be used as quoted.
     for cents in range(min(99, int(ceiling * 100)), int(ask * 100), -1):
         price = Decimal(cents) / 100
-        if qualifies(price):
+        if cash_contracts(cash, price) >= 1:
             return price
     return ask
 
@@ -293,7 +295,7 @@ class Execution:
     def __init__(self, mode="paper", api=None, per_order=0, per_day=0, flex_cents=DEFAULT_FLEX_CENTS):
         self.mode, self.api = mode, api
         self.per_order, self.per_day = per_order, per_day
-        self.flex_cents = min(10, max(0, flex_cents))
+        self.flex_cents = flex_cents
         self.balance = None
         self.balance_index = None
         self.balance_at = None
@@ -316,7 +318,7 @@ class Execution:
             setting = os.getenv("LIVE_PRICE_FLEX_CENTS", str(DEFAULT_FLEX_CENTS)).strip()
             if not re.fullmatch(r"[0-9]{1,2}", setting):
                 raise ValueError("Set LIVE_PRICE_FLEX_CENTS to a whole number from 0 to 99.")
-            flex = min(10, int(setting))
+            flex = int(setting)
         try:
             api = Kalshi.from_env()
         except ValueError as exc:
@@ -355,15 +357,25 @@ class Execution:
             return
         if not ticker.startswith("KXBTC15M-") or order["side"] not in ("YES", "NO"):
             return
-        signal_ask = number(order["price"])
-        if not 0 < signal_ask < 1 or signal_ask != signal_ask.quantize(Decimal(".0001")):
-            return
         attempt = order.get("live_attempt", 1)
+        # The first signal has just passed paper's chart and calibration checks.
+        forecast = order.get("confidence") if attempt == 1 else order.get("live_probability")
         with db() as c:
             if attempt != next_attempt(c, ticker, account, order["side"], sampled):
                 return
-        confidence = number(order["confidence"])
-        if confidence < Decimal(".60") or confidence > 1:
+            if attempt > 1:
+                # Older workers send a recalculated quote on retries. Read the committed paper fill.
+                paper = c.execute("""SELECT actual FROM observations
+                                     WHERE account=? AND ticker=? AND actual IS NOT NULL AND result IS NULL""",
+                                  (account, ticker)).fetchone()
+                if paper is None:
+                    return
+                original = json.loads(paper["actual"])
+                if original["side"] != order["side"]:
+                    return
+                order = original
+        signal_ask = number(order["price"])
+        if not 0 < signal_ask < 1 or signal_ask != signal_ask.quantize(Decimal(".0001")):
             return
         identity = "kalshi:btc-anytime:primary:" + ticker
         if attempt > 1:
@@ -395,6 +407,9 @@ class Execution:
                 spread = book["YES"][0] + book["NO"][0] - 1
                 if not 0 <= spread <= Decimal(".10"):
                     quote_issue = "Live spread outside the strategy range."
+                elif book_ask > signal_ask + PAPER_PRICE_ALLOWANCE:
+                    quote_issue = (f"Live ask ${book_ask:.4f} exceeds the paper entry "
+                                   f"of ${signal_ask:.4f} plus 10¢.")
                 elif depth < 1:
                     quote_issue = "Less than one contract available at the live ask."
             except READ_ERRORS as exc:
@@ -413,7 +428,7 @@ class Execution:
                 reason = "Entries paused or paper session changed."
             if now >= close or not 0 <= now - sampled <= FRESH_SECONDS:
                 reason = "Signal expired before submission."
-            budget = min(self.per_order, self.per_day - day_used(c, now), cash)
+            budget = min(self.per_order, self.per_day - day_used(c, now), cash, order["n"] * micros(signal_ask))
             count = 0
             price = None
             if not reason and not quote_issue and not limited:
@@ -423,29 +438,35 @@ class Execution:
                 elif budget < micros(book_ask):
                     reason = "Remaining order or daily budget cannot cover one contract."
                 else:
-                    # Fresh independent forecast must cover the actual live ask before fees.
-                    price = book_ask
-                    if confidence <= price:
-                        price = None
-                        quote_issue = "Live ask meets or exceeds independent forecast."
-                    else:
-                        count = min(depth, budget // micros(price), cash_contracts(cash, price))
+                    price = buy_limit(book_ask, self.flex_cents, Decimal(budget) / MICROS, cash,
+                                      paper_price=signal_ask)
+                    if price is not None:
+                        count = min(order["n"], depth, budget // micros(price), cash_contracts(cash, price))
+                        estimated_fee = (BTC_TAKER_RATE * count * price * (1 - price)).quantize(
+                            Decimal(".01"), rounding=ROUND_CEILING)
+                        if forecast is None:
+                            quote_issue = "Current chart unavailable or no longer supports the original side."
+                        elif not (0 < number(forecast) <= 1 and
+                                  number(forecast) * count > price * count + estimated_fee):
+                            quote_issue = (f"Updated {order['side']} forecast {number(forecast):.1%} "
+                                           f"does not cover the ${price:.4f} buy limit plus estimated fees.")
+                        if quote_issue:
+                            count = 0
             state = "unconfirmed"
             if reason:
                 state = "skipped"
             elif limited:
                 state = "rate_limited"
-                reason = limited + ". No order sent."
-                reason += " Will recheck while the market is open."
+                reason = limited + ". No order sent. Will recheck the same paper entry while the market is open."
             elif quote_issue:
                 state = "quote_missed"
             # Commit before sending. Only the winning worker may transmit this attempt,
             # even if the response is lost or the process dies immediately afterward.
             inserted = c.execute("""INSERT OR IGNORE INTO live_orders
-                (ticker,attempt,account_id,signal_price,client_id,opened,side,price,requested,reserved,state,details,entry_forecast)
-                VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?)""",
+                (ticker,attempt,account_id,signal_price,client_id,opened,side,price,requested,reserved,state,details)
+                VALUES(?,?,?,?,?,?,?,?,?,?,?,?)""",
                 (ticker, attempt, account, str(signal_ask), client_id, now, order["side"], str(price or book_ask or signal_ask),
-                 count, count * micros(price) if count else 0, state, reason or quote_issue, float(confidence)))
+                 count, count * micros(price) if count else 0, state, reason or quote_issue))
             if not count or inserted.rowcount != 1:
                 return
         # SQLite can block on commit. Recheck freshness immediately before transmission.
@@ -542,33 +563,14 @@ class Execution:
                           (now, detail, detail, row["client_id"]))
 
     def snapshot(self, c):
-        rows = c.execute("""SELECT l.*, (SELECT o.result FROM observations o
-                    WHERE o.ticker=l.ticker AND o.result IN ('YES','NO')
-                    ORDER BY o.settled DESC LIMIT 1) AS outcome
-                    FROM live_orders l ORDER BY l.opened DESC""")
-        orders, trades = [], []
-        for row in rows:
-            r = dict(row)
-            r['net_pnl'] = None
-            r['average_price'] = None
-            if r['filled'] is not None and number(r['filled']) > 0 and r['principal'] is not None:
-                n = number(r['filled'])
-                r['average_price'] = float(Decimal(r['principal']) / MICROS / n)
-                if r['outcome'] and r['fees'] is not None:
-                    payout = n * MICROS if r['side'] == r['outcome'] else 0
-                    r['net_pnl'] = int(payout - r['principal'] - r['fees'])
-                trades.append(r)
-            if len(orders) < 50:
-                orders.append(r)
-        settled = [r for r in trades if r['net_pnl'] is not None]
-        wins = sum(r['side'] == r['outcome'] for r in settled)
-        performance = dict(net=sum(r['net_pnl'] for r in settled), settled=len(settled),
-                           pending=len(trades)-len(settled), wins=wins,
-                           rate=round(100*wins/len(settled),1) if settled else None)
+        rows = c.execute("""SELECT ticker, attempt, signal_price, side, opened, state, details, price, requested, filled,
+                                   principal, fees, exchange_id, client_id FROM live_orders ORDER BY opened DESC LIMIT 50""")
         return dict(mode=self.mode, connection=self.connection, balance=self.balance, balance_at=self.balance_at,
-                    balance_index=self.balance_index, per_order=self.per_order, per_day=self.per_day,
-                    used=day_used(c, time.time()), max_attempts=MAX_ATTEMPTS, flex_cents=self.flex_cents,
-                    orders=orders, trades=trades[:100], performance=performance)
+                    balance_index=self.balance_index,
+                    per_order=self.per_order, per_day=self.per_day, used=day_used(c, time.time()),
+                    max_attempts=None, flex_cents=self.flex_cents,
+                    paper_price_allowance_cents=int(PAPER_PRICE_ALLOWANCE * 100),
+                    orders=[dict(r) for r in rows])
 
 
 execution = Execution()
