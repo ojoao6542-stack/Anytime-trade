@@ -12,13 +12,14 @@ from urllib.error import HTTPError
 from urllib.parse import quote, urlencode
 from urllib.request import HTTPRedirectHandler, Request, build_opener
 
+
 API_ROOT = "https://external-api.kalshi.com"
 API_PATH = "/trade-api/v2"
 MICROS = 1_000_000
 FRESH_SECONDS = 12
-MAX_ATTEMPTS = 3
+MAX_ATTEMPTS = None
 RETRY_INTERVAL = 10
-DEFAULT_FLEX_CENTS = 0
+DEFAULT_FLEX_CENTS = 10
 # Standard KXBTC15M taker fee estimate, applied only when sizing against cash.
 BTC_TAKER_RATE = Decimal("0.07")
 
@@ -240,9 +241,9 @@ def next_attempt(c, ticker, account, side, sampled):
                         WHERE ticker=? ORDER BY attempt DESC LIMIT 1""", (ticker,)).fetchone()
     if last is None:
         return 1
-    if (last["state"] in ("unfilled", "quote_missed", "rate_limited") and last["account_id"] == account and last["side"] == side
-            and last["attempt"] < MAX_ATTEMPTS):
-        delay = RETRY_INTERVAL * 2 ** (last["attempt"] - 1) if last["state"] == "rate_limited" else RETRY_INTERVAL
+    if (last["state"] in ("unfilled", "quote_missed", "rate_limited") and last["account_id"] == account 
+            ):
+        delay = RETRY_INTERVAL * 2 ** min(3, last["attempt"] - 1) if last["state"] == "rate_limited" else RETRY_INTERVAL
         if sampled >= last["opened"] + delay:
             return last["attempt"] + 1
     return None
@@ -269,14 +270,19 @@ def cash_contracts(cash, price):
     return int(cash_dollars // unit_cost)
 
 
-def buy_limit(ask, flex_cents, affordable, cash):
-    # The caller has already checked that the quoted ask is affordable.
+def buy_limit(ask, confidence, flex_cents, affordable, cash=None):
     ceiling = min(ask + Decimal(flex_cents) / 100, affordable)
+
+    def qualifies(price):
+        return round(confidence, 12) >= float(price) and (cash is None or cash_contracts(cash, price) >= 1)
+
+    if ask > ceiling or not qualifies(ask):
+        return None
     # Whole-cent prices are valid across the supported tick schedules. A valid
     # displayed fractional-cent ask can also be used as quoted.
     for cents in range(min(99, int(ceiling * 100)), int(ask * 100), -1):
         price = Decimal(cents) / 100
-        if cash_contracts(cash, price) >= 1:
+        if qualifies(price):
             return price
     return ask
 
@@ -285,7 +291,7 @@ class Execution:
     def __init__(self, mode="paper", api=None, per_order=0, per_day=0, flex_cents=DEFAULT_FLEX_CENTS):
         self.mode, self.api = mode, api
         self.per_order, self.per_day = per_order, per_day
-        self.flex_cents = flex_cents
+        self.flex_cents = min(10, max(0, flex_cents))
         self.balance = None
         self.balance_index = None
         self.balance_at = None
@@ -308,7 +314,7 @@ class Execution:
             setting = os.getenv("LIVE_PRICE_FLEX_CENTS", str(DEFAULT_FLEX_CENTS)).strip()
             if not re.fullmatch(r"[0-9]{1,2}", setting):
                 raise ValueError("Set LIVE_PRICE_FLEX_CENTS to a whole number from 0 to 99.")
-            flex = int(setting)
+            flex = min(10, int(setting))
         try:
             api = Kalshi.from_env()
         except ValueError as exc:
@@ -354,6 +360,9 @@ class Execution:
         with db() as c:
             if attempt != next_attempt(c, ticker, account, order["side"], sampled):
                 return
+        confidence = number(order["confidence"])
+        if confidence < Decimal(".60") or confidence > 1:
+            return
         identity = "kalshi:btc-anytime:primary:" + ticker
         if attempt > 1:
             identity += f":attempt:{attempt}"
@@ -402,7 +411,7 @@ class Execution:
                 reason = "Entries paused or paper session changed."
             if now >= close or not 0 <= now - sampled <= FRESH_SECONDS:
                 reason = "Signal expired before submission."
-            budget = min(self.per_order, self.per_day - day_used(c, now), cash, order["n"] * micros(signal_ask))
+            budget = min(self.per_order, self.per_day - day_used(c, now), cash)
             count = 0
             price = None
             if not reason and not quote_issue and not limited:
@@ -412,18 +421,20 @@ class Execution:
                 elif budget < micros(book_ask):
                     reason = "Remaining order or daily budget cannot cover one contract."
                 else:
-                    price = buy_limit(book_ask, self.flex_cents, Decimal(budget) / MICROS, cash)
-                    count = min(order["n"], depth, budget // micros(price), cash_contracts(cash, price))
+                    # Fresh independent forecast must cover the actual live ask before fees.
+                    price = book_ask
+                    if confidence <= price:
+                        price = None
+                        quote_issue = "Live ask meets or exceeds independent forecast."
+                    else:
+                        count = min(depth, budget // micros(price), cash_contracts(cash, price))
             state = "unconfirmed"
             if reason:
                 state = "skipped"
             elif limited:
                 state = "rate_limited"
                 reason = limited + ". No order sent."
-                if attempt < MAX_ATTEMPTS:
-                    reason += " Will recheck the same paper entry while the market is open."
-                else:
-                    reason += " Market attempt limit reached."
+                reason += " Will recheck while the market is open."
             elif quote_issue:
                 state = "quote_missed"
             # Commit before sending. Only the winning worker may transmit this attempt,
