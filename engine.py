@@ -1,5 +1,6 @@
 import confidence
 import live
+from strategy import required_edge
 from decimal import Decimal, ROUND_CEILING
 import base64
 import forecast_test
@@ -261,6 +262,7 @@ def record_account(c, a, m, close, spot, now, chart):
                             FROM observations WHERE account=? AND ticker=?""",
                          (aid,m["ticker"])).fetchone()
     locked = existing is not None and existing["locked"]
+    prior_paper = None
     if locked:
         if live.execution.mode != "live" or not existing["actual"] or existing["result"] is not None:
             return
@@ -268,8 +270,6 @@ def record_account(c, a, m, close, spot, now, chart):
         attempt = live.next_attempt(c, m["ticker"], aid, prior_paper["side"], now)
         if attempt is None or attempt == 1:
             return
-        # Retry the recorded entry on its original side and budget.
-        return dict(prior_paper, live_attempt=attempt)
     model = json.loads(a["model"])
     q = quotes(m)
     strike = float(m["floor_strike"])
@@ -294,12 +294,18 @@ def record_account(c, a, m, close, spot, now, chart):
         base, x = forecast
         snap.update(base=base, x=x)
         count, reserved = open_risk(c, aid)
-        available = min(50, a["cash"], DAILY + daily(c,aid,now) - reserved)
+        # The same paper position already occupies a slot and has its risk reserved.
+        existing_cost = prior_paper["paid"] if prior_paper else 0
+        if prior_paper:
+            count -= 1
+        available = min(50, a["cash"] + existing_cost, DAILY + daily(c,aid,now) - reserved + existing_cost)
         allowed = (side,) if side else ()
         for label, weights in (("active", model["active"]), ("rival", model["frozen"])):
             prob = probability(base, weights, x)
             snap[label] = prob
             snap[label+"_order"] = sized_order(prob,q,20,available,allowed) if count < MAX_POSITIONS else None
+        if prior_paper and side != prior_paper["side"]:
+            return
         if not allowed:
             reason = "Waiting for the chart direction to agree with the target"
         elif count >= MAX_POSITIONS or available < 20:
@@ -312,12 +318,17 @@ def record_account(c, a, m, close, spot, now, chart):
     snap["reason"] = reason
     if actual:
         actual["entry_rule"] = a["rule"]
-        actual = confidence.screen(c, aid, m["ticker"], close, actual, actual["price"])
+        actual = confidence.screen(c, aid, m["ticker"], close, actual, actual["price"] + required_edge(actual["price"]))
         if actual is None:
             reason = "Skipped after entry confidence adjustment"
             snap["reason"] = reason
-        else:
+        elif not prior_paper:
             confidence.filled(c, aid, m["ticker"], actual)
+    if prior_paper:
+        # A fresh live retry must never book or train on a second paper trade.
+        if actual:
+            actual["live_attempt"] = attempt
+        return actual
     encoded = json.dumps(actual) if actual else None
     c.execute("""INSERT INTO observations(account,ticker,opened,close,snap,actual,epoch)
                  VALUES(?,?,?,?,?,?,?)
@@ -377,15 +388,7 @@ def settle(aid, oid, result, value, now):
 
 
 def cycle():
-    live.execution.poll(db, refresh_balance=False)
-    try:
-        scan_markets()
-    finally:
-        # A live entry already read the balance, so its scan needs no dashboard read.
-        live.execution.refresh_display_balance()
-
-
-def scan_markets():
+    live.execution.poll(db)
     now = time.time()
     with db(True) as c:
         a = account(c)
