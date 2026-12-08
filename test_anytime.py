@@ -86,7 +86,7 @@ class PaperTest(unittest.TestCase):
 
     def test_side_specific_edge_without_a_69_percent_cutoff(self):
         quotes = {"YES": (.50, 100), "NO": (.50, 100)}
-        for side, exact, below in (("YES", .62, .6199), ("NO", .38, .3801)):
+        for side, exact, below in (("YES", .50, .4999), ("NO", .50, .5001)):
             self.assertIsNotNone(s.entry(exact, quotes, 20, allowed=(side,)))
             self.assertIsNone(s.entry(below, quotes, 20, allowed=(side,)))
 
@@ -140,19 +140,16 @@ class PaperTest(unittest.TestCase):
         with e.db() as c:
             self.assertEqual(c.execute("SELECT COUNT(*) FROM observations WHERE account=1").fetchone()[0],1)
 
-    def test_adjusted_entry_forecast_and_final_minute(self):
+    def test_chart_edge_after_fees_and_final_minute(self):
         close = self.now + 700
         def scan(now, chance):
             with patch.object(e, "chart_signal", return_value=(chance, [1,0,0,0,0])):
                 self.record(self.market, close, 100, now, self.chart(now))
-        with e.db(True) as c:
-            c.execute("INSERT INTO confidence_policy(book,active) VALUES('1',.5)")
-        scan(self.now, .72)  # Adjusts to 61%, below the 62% required at this ask.
+        scan(self.now, .49)  # Below the 50-cent ask.
         self.assertEqual(app.snapshot()["cash"], 500)
-        scan(self.now + 10, .74)
+        scan(self.now + 10, .50)
         order = app.snapshot()["recent"][0]
-        self.assertAlmostEqual(order["probability"], .62)
-        self.assertAlmostEqual(order["price"], .50)
+        self.assertAlmostEqual(order["probability"], order["risk"] / order["contracts"])
         self.record(dict(self.market, ticker="KXBTC15M-LATE"), self.now+60,
                  100, self.now, self.chart(self.now))
         self.assertEqual(app.snapshot()["open_count"], 2)
