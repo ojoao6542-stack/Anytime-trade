@@ -241,7 +241,7 @@ def next_attempt(c, ticker, account, side, sampled):
                         WHERE ticker=? ORDER BY attempt DESC LIMIT 1""", (ticker,)).fetchone()
     if last is None:
         return 1
-    if (last["state"] in ("unfilled", "quote_missed", "rate_limited") and last["account_id"] == account and last["side"] == side
+    if (last["state"] in ("unfilled", "quote_missed", "rate_limited") and last["account_id"] == account 
             ):
         delay = RETRY_INTERVAL * 2 ** min(3, last["attempt"] - 1) if last["state"] == "rate_limited" else RETRY_INTERVAL
         if sampled >= last["opened"] + delay:
@@ -361,6 +361,8 @@ class Execution:
             if attempt != next_attempt(c, ticker, account, order["side"], sampled):
                 return
         confidence = number(order["confidence"])
+        if confidence < Decimal(".60") or confidence > 1:
+            return
         identity = "kalshi:btc-anytime:primary:" + ticker
         if attempt > 1:
             identity += f":attempt:{attempt}"
@@ -409,7 +411,7 @@ class Execution:
                 reason = "Entries paused or paper session changed."
             if now >= close or not 0 <= now - sampled <= FRESH_SECONDS:
                 reason = "Signal expired before submission."
-            budget = min(self.per_order, self.per_day - day_used(c, now), cash, order["n"] * micros(signal_ask))
+            budget = min(self.per_order, self.per_day - day_used(c, now), cash)
             count = 0
             price = None
             if not reason and not quote_issue and not limited:
@@ -419,17 +421,13 @@ class Execution:
                 elif budget < micros(book_ask):
                     reason = "Remaining order or daily budget cannot cover one contract."
                 else:
-                    ceiling = min(signal_ask + Decimal(self.flex_cents) / 100, Decimal('.99'))
-                    price = book_ask if book_ask <= ceiling else None
-                    if price is None:
-                        quote_issue = f"Live ask {book_ask} exceeds paper-based ceiling {ceiling}."
-                    elif book_ask <= signal_ask - Decimal('.10') and (
-                        not order.get('chart_confirmed') or confidence <= Decimal('.5') or
-                        confidence <= book_ask + BTC_TAKER_RATE * book_ask * (1-book_ask)):
+                    # Fresh independent forecast must cover the actual live ask before fees.
+                    price = book_ask
+                    if confidence <= price:
                         price = None
-                        quote_issue = "Price dropped 10 cents or more; fresh chart confirmation required."
+                        quote_issue = "Live ask meets or exceeds independent forecast."
                     else:
-                        count = min(order["n"], depth, budget // micros(price), cash_contracts(cash, price))
+                        count = min(depth, budget // micros(price), cash_contracts(cash, price))
             state = "unconfirmed"
             if reason:
                 state = "skipped"

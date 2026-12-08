@@ -229,15 +229,64 @@ def sized_order(prob, quotes, target, available, allowed):
     return max(choices,key=lambda o:o["confidence"]-o["price"],default=None)
 
 
+def independent_signal(c, a, m, close, spot, now, chart):
+    remaining = close - now
+    if not a['enabled'] or not 0 < remaining <= 900 or not spot or not chart:
+        return None
+    if 'open_time' in m and now < stamp(m['open_time']):
+        return None
+    if chart['end'] != int(now // 300) * 300:
+        return None
+    q = quotes(m)
+    strike = float(m['floor_strike'])
+    if not q or not math.isfinite(strike) or strike <= 0:
+        return None
+    pred = chart_signal(chart, spot, strike, remaining)
+    side = chart_side(chart, spot, strike, remaining) if pred else None
+    if not side:
+        return None
+    base, features = pred
+    model = json.loads(a['model'])
+    yes = probability(base, model['active'], features)
+    # Estimate transition effect from consecutive settled markets, not from a single win.
+    history = c.execute("""SELECT close,result FROM observations WHERE account=?
+        AND result IN ('YES','NO') AND close<=? AND settled<=?
+        ORDER BY close DESC LIMIT 301""", (a['id'], close-900, now)).fetchall()[::-1]
+    if history and abs(history[-1]['close'] - (close-900)) < 2:
+        previous = history[-1]['result']
+        pairs = [(x['result'], y['result']) for x,y in zip(history,history[1:])
+                 if abs(y['close']-x['close']-900)<2]
+        conditional = [y == 'YES' for x,y in pairs if x == previous]
+        if len(conditional) >= 20 and pairs:
+            overall = sum(y == 'YES' for x,y in pairs)/len(pairs)
+            effect = (sum(conditional)/len(conditional)-overall)*len(conditional)/(len(conditional)+40)
+            yes = max(.000001,min(.999999,yes+max(-.05,min(.05,effect))))
+    raw = yes if side == 'YES' else 1-yes
+    policy = c.execute("SELECT active FROM confidence_policy WHERE book=?", (str(a['id']),)).fetchone()
+    adjusted = confidence.adjusted(raw, policy[0] if policy else 1.)
+    price, depth = q[side]
+    if adjusted < .60 or adjusted <= price or depth < 1:
+        return None
+    attempt = live.next_attempt(c,m['ticker'],a['id'],side,now)
+    if attempt is None:
+        return None
+    budget = min(live.execution.per_order,live.execution.per_day-live.day_used(c,now))
+    n = min(depth, int(budget // live.micros(Decimal(str(price)))))
+    if n < 1:
+        return None
+    return dict(side=side,price=price,n=n,confidence=adjusted,live_attempt=attempt)
+
+
 def record(aid, m, close, spot, now, chart, *, quote_requested=None):
     with db(True) as c:
         current = account(c)
-        if aid != current["id"] or not current["enabled"]:
+        if aid != current['id'] or not current['enabled']:
             return
-        signal = record_account(c, current, m, close, spot, now, chart)
+        record_account(c, current, m, close, spot, now, chart)
+        signal = independent_signal(c,current,m,close,spot,now,chart) if live.execution.mode == 'live' else None
     if signal:
         sampled = now if quote_requested is None else quote_requested
-        live.execution.on_signal(db, aid, m["ticker"], close, sampled, signal)
+        live.execution.on_signal(db, aid, m['ticker'], close, sampled, signal)
 
 
 def record_account(c, a, m, close, spot, now, chart):
@@ -261,14 +310,9 @@ def record_account(c, a, m, close, spot, now, chart):
                             FROM observations WHERE account=? AND ticker=?""",
                          (aid,m["ticker"])).fetchone()
     locked = existing is not None and existing["locked"]
-    prior_paper = None
     if locked:
-        if live.execution.mode != "live" or not existing["actual"] or existing["result"] is not None:
-            return
-        prior_paper = json.loads(existing["actual"])
-        attempt = live.next_attempt(c, m["ticker"], aid, prior_paper["side"], now)
-        if attempt is None or attempt == 1:
-            return
+        return
+    prior_paper = None
     model = json.loads(a["model"])
     q = quotes(m)
     strike = float(m["floor_strike"])
