@@ -5,7 +5,8 @@ import os
 import re
 import time
 import uuid
-from decimal import Decimal, InvalidOperation, ROUND_CEILING
+from datetime import datetime
+from decimal import Decimal, InvalidOperation
 from http.client import HTTPException
 from pathlib import Path
 from urllib.error import HTTPError
@@ -18,7 +19,6 @@ MICROS = 1_000_000
 FRESH_SECONDS = 12
 RETRY_INTERVAL = 10
 DEFAULT_FLEX_CENTS = 0
-PAPER_PRICE_ALLOWANCE = Decimal("0.10")
 # Standard KXBTC15M taker fee estimate, applied only when sizing against cash.
 BTC_TAKER_RATE = Decimal("0.07")
 
@@ -219,6 +219,10 @@ def init(c):
         c.execute(f"""INSERT INTO live_orders ({fields},attempt,signal_price)
                       SELECT {fields},1,price FROM live_orders_legacy""")
         c.execute("DROP TABLE live_orders_legacy")
+    columns = {row[1] for row in c.execute("PRAGMA table_info(live_orders)")}
+    for name in ("entry_forecast", "first_fill_time"):
+        if name not in columns:
+            c.execute(f"ALTER TABLE live_orders ADD COLUMN {name} REAL")
     c.execute("CREATE INDEX IF NOT EXISTS live_orders_by_time ON live_orders(opened)")
 
 
@@ -256,18 +260,18 @@ def next_attempt(c, ticker, account, side, sampled):
     return None
 
 
+def orderbook_ask(data, side):
+    levels = data["orderbook_fp"]["no_dollars" if side == "YES" else "yes_dollars"]
+    if not levels:
+        raise ValueError("Empty order book on the requested side")
+    bid, quantity = map(number, levels[-1])
+    if not 0 < bid < 1 or bid != bid.quantize(Decimal(".0001")) or quantity <= 0:
+        raise ValueError("Invalid order book level")
+    return 1 - bid, int(quantity)
+
+
 def orderbook_quotes(data):
-    book = data["orderbook_fp"]
-    quotes = {}
-    for side, bids in (("YES", book["no_dollars"]), ("NO", book["yes_dollars"])):
-        if not bids:
-            raise ValueError("Empty order book")
-        bid, quantity = bids[-1]
-        bid, quantity = number(bid), number(quantity)
-        if not 0 < bid < 1 or bid != bid.quantize(Decimal(".0001")) or quantity <= 0:
-            raise ValueError("Invalid order book level")
-        quotes[side] = (1 - bid, int(quantity))
-    return quotes
+    return {side: orderbook_ask(data, side) for side in ("YES", "NO")}
 
 
 def cash_contracts(cash, price):
@@ -277,9 +281,9 @@ def cash_contracts(cash, price):
     return int(cash_dollars // unit_cost)
 
 
-def buy_limit(ask, flex_cents, affordable, cash, *, paper_price):
+def buy_limit(ask, flex_cents, affordable, cash):
     # The caller has already checked that the quoted ask is affordable.
-    ceiling = min(paper_price + PAPER_PRICE_ALLOWANCE, ask + Decimal(flex_cents) / 100, affordable)
+    ceiling = min(ask + Decimal(flex_cents) / 100, affordable)
     if ask > ceiling:
         return None
     # Whole-cent prices are valid across the supported tick schedules. A valid
@@ -358,8 +362,6 @@ class Execution:
         if not ticker.startswith("KXBTC15M-") or order["side"] not in ("YES", "NO"):
             return
         attempt = order.get("live_attempt", 1)
-        # The first signal has just passed paper's chart and calibration checks.
-        forecast = order.get("confidence") if attempt == 1 else order.get("live_probability")
         with db() as c:
             if attempt != next_attempt(c, ticker, account, order["side"], sampled):
                 return
@@ -374,6 +376,7 @@ class Execution:
                 if original["side"] != order["side"]:
                     return
                 order = original
+        forecast = order.get("confidence")
         signal_ask = number(order["price"])
         if not 0 < signal_ask < 1 or signal_ask != signal_ask.quantize(Decimal(".0001")):
             return
@@ -402,15 +405,9 @@ class Execution:
         if not reason and not limited:
             try:
                 path = "/markets/" + quote(ticker, safe="") + "/orderbook"
-                book = orderbook_quotes(self.api.call("GET", path, query={"depth": 1}))
-                book_ask, depth = book[order["side"]]
-                spread = book["YES"][0] + book["NO"][0] - 1
-                if not 0 <= spread <= Decimal(".10"):
-                    quote_issue = "Live spread outside the strategy range."
-                elif book_ask > signal_ask + PAPER_PRICE_ALLOWANCE:
-                    quote_issue = (f"Live ask ${book_ask:.4f} exceeds the paper entry "
-                                   f"of ${signal_ask:.4f} plus 10¢.")
-                elif depth < 1:
+                book = self.api.call("GET", path, query={"depth": 1})
+                book_ask, depth = orderbook_ask(book, order["side"])
+                if depth < 1:
                     quote_issue = "Less than one contract available at the live ask."
             except READ_ERRORS as exc:
                 if isinstance(exc, APIError) and exc.status == 429:
@@ -438,20 +435,9 @@ class Execution:
                 elif budget < micros(book_ask):
                     reason = "Remaining order or daily budget cannot cover one contract."
                 else:
-                    price = buy_limit(book_ask, self.flex_cents, Decimal(budget) / MICROS, cash,
-                                      paper_price=signal_ask)
+                    price = buy_limit(book_ask, self.flex_cents, Decimal(budget) / MICROS, cash)
                     if price is not None:
                         count = min(order["n"], depth, budget // micros(price), cash_contracts(cash, price))
-                        estimated_fee = (BTC_TAKER_RATE * count * price * (1 - price)).quantize(
-                            Decimal(".01"), rounding=ROUND_CEILING)
-                        if forecast is None:
-                            quote_issue = "Current chart unavailable or no longer supports the original side."
-                        elif not (0 < number(forecast) <= 1 and
-                                  number(forecast) * count > price * count + estimated_fee):
-                            quote_issue = (f"Updated {order['side']} forecast {number(forecast):.1%} "
-                                           f"does not cover the ${price:.4f} buy limit plus estimated fees.")
-                        if quote_issue:
-                            count = 0
             state = "unconfirmed"
             if reason:
                 state = "skipped"
@@ -463,10 +449,10 @@ class Execution:
             # Commit before sending. Only the winning worker may transmit this attempt,
             # even if the response is lost or the process dies immediately afterward.
             inserted = c.execute("""INSERT OR IGNORE INTO live_orders
-                (ticker,attempt,account_id,signal_price,client_id,opened,side,price,requested,reserved,state,details)
-                VALUES(?,?,?,?,?,?,?,?,?,?,?,?)""",
+                (ticker,attempt,account_id,signal_price,client_id,opened,side,price,requested,reserved,state,details,entry_forecast)
+                VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?)""",
                 (ticker, attempt, account, str(signal_ask), client_id, now, order["side"], str(price or book_ask or signal_ask),
-                 count, count * micros(price) if count else 0, state, reason or quote_issue))
+                 count, count * micros(price) if count else 0, state, reason or quote_issue, float(forecast) if forecast is not None else None))
             if not count or inserted.rowcount != 1:
                 return
         # SQLite can block on commit. Recheck freshness immediately before transmission.
@@ -513,6 +499,7 @@ class Execution:
             raise ValueError("Unexpected filled quantity")
         n = principal = fees = Decimal(0)
         seen = set()
+        fill_times = []
         if expected:
             for f in self.api.pages("/portfolio/fills", "fills", order_id=order["order_id"]):
                 if f["order_id"] != order["order_id"] or f["ticker"] != row["ticker"] or f["outcome_side"].upper() != row["side"]:
@@ -524,6 +511,12 @@ class Execution:
                 price = number(f[row["side"].lower() + "_price_dollars"])
                 if price > number(row["price"]):
                     raise ValueError("Fill price above limit")
+                try:
+                    stamp = datetime.fromisoformat(f["created_time"].replace("Z", "+00:00"))
+                    if stamp.tzinfo is not None:
+                        fill_times.append(stamp.timestamp())
+                except (KeyError, ValueError, TypeError, AttributeError, OverflowError, OSError):
+                    pass
                 n += units
                 principal += units * price
                 fees += number(f["fee_cost"])
@@ -531,9 +524,10 @@ class Execution:
             return  # Fill records may lag the order response.
         state = "filled" if n == row["requested"] else "partial" if n else "unfilled"
         with db(True) as c:
-            c.execute("""UPDATE live_orders SET state=?,details='',exchange_id=?,filled=?,principal=?,fees=?
+            c.execute("""UPDATE live_orders SET state=?,details='',exchange_id=?,filled=?,principal=?,fees=?,first_fill_time=?
                          WHERE client_id=? AND state IN ('unconfirmed','confirming')""",
-                      (state, order["order_id"], str(n), micros(principal), micros(fees), row["client_id"]))
+                      (state, order["order_id"], str(n), micros(principal), micros(fees),
+                       min(fill_times) if fill_times and len(fill_times) == len(seen) else None, row["client_id"]))
 
     def refresh_display_balance(self):
         if self.api is not None and time.time() >= self.next_check:
@@ -569,7 +563,6 @@ class Execution:
                     balance_index=self.balance_index,
                     per_order=self.per_order, per_day=self.per_day, used=day_used(c, time.time()),
                     max_attempts=None, flex_cents=self.flex_cents,
-                    paper_price_allowance_cents=int(PAPER_PRICE_ALLOWANCE * 100),
                     orders=[dict(r) for r in rows])
 
 

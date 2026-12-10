@@ -76,6 +76,9 @@ def init():
             snap TEXT, actual TEXT, result TEXT, settled REAL, pnl REAL, epoch INTEGER,
             UNIQUE(account,ticker))""")
         c.execute("CREATE TABLE IF NOT EXISTS chart_cache(id INTEGER PRIMARY KEY, end INTEGER, forecast TEXT)")
+        if "settlement_value" not in {r[1] for r in c.execute("PRAGMA table_info(observations)")}:
+            c.execute("ALTER TABLE observations ADD COLUMN settlement_value REAL")
+        c.execute("CREATE INDEX IF NOT EXISTS observations_market ON observations(ticker)")
         live.init(c)
         confidence.init(c)
         forecast_test.init(c)
@@ -268,19 +271,7 @@ def record_account(c, a, m, close, spot, now, chart):
         attempt = live.next_attempt(c, m["ticker"], aid, prior_paper["side"], now)
         if attempt is None or attempt == 1:
             return
-        # Re-evaluate the original side without writing a second learning sample.
-        adjusted = None
-        strike = float(m["floor_strike"])
-        if (spot is not None and math.isfinite(spot) and spot > 0 and math.isfinite(strike)
-                and strike > 0 and chart and chart["end"] == int(now // 300) * 300):
-            pred = chart_signal(chart, spot, strike, remaining)
-            if pred and chart_side(chart, spot, strike, remaining) == prior_paper["side"]:
-                base, features = pred
-                yes = probability(base, json.loads(a["model"])["active"], features)
-                raw = yes if prior_paper["side"] == "YES" else 1 - yes
-                policy = c.execute("SELECT active FROM confidence_policy WHERE book=?", (str(aid),)).fetchone()
-                adjusted = confidence.adjusted(raw, policy[0] if policy else 1.)
-        return dict(prior_paper, live_attempt=attempt, live_probability=adjusted)
+        return dict(prior_paper, live_attempt=attempt)
     model = json.loads(a["model"])
     q = quotes(m)
     strike = float(m["floor_strike"])
@@ -375,7 +366,7 @@ def settle(aid, oid, result, value, now):
             payout = order["n"] * (value if order["side"]=="YES" else 1-value)
         pnl = round(payout-order["paid"],6) if order else None
         confidence.finish(c, aid, r["ticker"], result, now)
-        c.execute("UPDATE observations SET settled=?,result=?,pnl=? WHERE id=?",(now,result,pnl,oid))
+        c.execute("UPDATE observations SET settled=?,result=?,pnl=?,settlement_value=? WHERE id=?",(now,result,pnl,value,oid))
         if a["rule"] != ENTRY_RULE:
             # Settle any pre-upgrade fill against its retired ledger only.
             c.execute("UPDATE anytime_accounts SET cash=cash+? WHERE id=?", (payout, aid))
