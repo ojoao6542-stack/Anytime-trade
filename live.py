@@ -50,9 +50,31 @@ def limit_setting(name):
 
 
 class APIError(Exception):
-    def __init__(self, status, operation):
+    def __init__(self, status, operation, reason=""):
         self.status = status
-        super().__init__(f"Kalshi returned HTTP {status} for {operation}")
+        summary = f"Kalshi returned HTTP {status} for {operation}"
+        super().__init__(f"{reason} (HTTP {status})" if reason else summary)
+
+
+def rejection_reason(response):
+    # The exchange wraps most errors in "error". Request parsing errors use the root.
+    try:
+        payload = json.loads(response.read(8192))
+    except (ValueError, OSError, HTTPException, RecursionError):
+        return ""
+    if not isinstance(payload, dict):
+        return ""
+    error = payload.get("error")
+    if not isinstance(error, dict):
+        error = {}
+    parts = []
+    for field in ("code", "message", "details"):
+        value = error.get(field) or payload.get(field)
+        if isinstance(value, str):
+            value = " ".join(value.split())[:300]
+            if value and value not in parts:
+                parts.append(value)
+    return " · ".join(parts)
 
 
 class NoRedirect(HTTPRedirectHandler):
@@ -131,8 +153,11 @@ class Kalshi:
                     raise ValueError("Unexpected Kalshi response")
                 return data
         except HTTPError as exc:
-            exc.close()
-            raise APIError(exc.code, path) from None
+            try:
+                reason = rejection_reason(exc)
+            finally:
+                exc.close()
+            raise APIError(exc.code, path, reason) from None
 
     def pages(self, path, field, **filters):
         query = dict(subaccount=0, limit=100, **filters)

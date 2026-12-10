@@ -9,6 +9,7 @@ from concurrent.futures import ThreadPoolExecutor
 from decimal import Decimal
 from pathlib import Path
 from unittest.mock import Mock, patch
+from urllib.error import HTTPError
 
 from cryptography.hazmat.primitives import hashes, serialization
 from cryptography.hazmat.primitives.asymmetric import ed25519, padding, rsa
@@ -162,6 +163,31 @@ class LiveOrdersTest(unittest.TestCase):
         self.signal("KXBTC15M-B")
         self.assertEqual(self.orders()["KXBTC15M-B"]["state"], "unconfirmed")
         self.assertEqual(app.snapshot()["execution"]["used"], 2800000)
+
+    def test_exchange_rejection_reason_reaches_the_dashboard(self):
+        client = live.Kalshi("test", ed25519.Ed25519PrivateKey.generate())
+        client.opener = Mock()
+        cases = [
+            ({"error": {"code": "invalid_price", "message": "Invalid price", "details": "Off tick"}},
+             "invalid_price · Invalid price · Off tick (HTTP 400)"),
+            ({"code": "bad_request", "message": "Bad request", "details": "Invalid field"},
+             "bad_request · Bad request · Invalid field (HTTP 400)"),
+        ]
+        for index, (body, expected) in enumerate(cases):
+            with self.subTest(body=body):
+                stream = io.BytesIO(json.dumps(body).encode())
+                client.opener.open.side_effect = HTTPError("https://example.invalid", 400, "", {}, stream)
+                # Exercise the real transport for submission, with fixture market and balance reads.
+                fixture_call = self.api.call
+                def route(method, path, **kwargs):
+                    return (client.call if method == "POST" else fixture_call)(method, path, **kwargs)
+                ticker = f"KXBTC15M-ERROR-{index}"
+                with patch.object(self.api, "call", side_effect=route):
+                    self.signal(ticker)
+                row = self.orders()[ticker]
+                self.assertEqual((row["state"], row["details"]), ("rejected", expected))
+                self.assertEqual(app.snapshot()["execution"]["used"], 0)
+                self.assertTrue(stream.closed)
 
     def test_existing_entry_not_replayed_on_switch_and_no_publication_before_commit(self):
         now = time.time()
@@ -436,6 +462,18 @@ class LiveOrdersTest(unittest.TestCase):
 
 
 class SigningTest(unittest.TestCase):
+    def test_missing_or_unreadable_error_body_preserves_http_status(self):
+        client = live.Kalshi("test", ed25519.Ed25519PrivateKey.generate())
+        client.opener = Mock()
+        unreadable = Mock(wraps=io.BytesIO())
+        unreadable.read.side_effect = TimeoutError()
+        for stream in [io.BytesIO(b""), io.BytesIO(b"<html>Bad gateway</html>"), unreadable]:
+            client.opener.open.side_effect = HTTPError("https://example.invalid", 400, "", {}, stream)
+            with self.assertRaises(live.APIError) as raised:
+                client.call("POST", "/portfolio/events/orders", body={})
+            self.assertEqual(raised.exception.status, 400)
+            self.assertEqual(str(raised.exception), "Kalshi returned HTTP 400 for /portfolio/events/orders")
+
     def test_production_signatures_and_query_exclusion(self):
         keys = [ed25519.Ed25519PrivateKey.generate(), rsa.generate_private_key(public_exponent=65537, key_size=2048)]
         for key in keys:
