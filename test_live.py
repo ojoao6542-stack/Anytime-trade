@@ -26,6 +26,8 @@ class Exchange:
         self.orders = {}
         self.fills = {}
         self.balance = "100.00"
+        self.exchange_index = 2
+        self.balance_queries = []
         self.positions = []
         self.resting = []
         self.submit_error = None
@@ -47,10 +49,18 @@ class Exchange:
             exchange_id = body["ticker"] if number == 1 else f"{body['ticker']}-{number}"
             return {"order_id": exchange_id, "client_order_id": body["client_order_id"]}
         if path == "/portfolio/balance":
+            self.balance_queries.append(query)
+            if query == {"subaccount": 0}:
+                return {"balance_dollars": "118.01"}
+            assert query == {"subaccount": 0, "exchange_index": self.exchange_index}
             return {"balance_dollars": self.balance}
         if path.endswith("/orderbook"):
             assert method == "GET" and query == {"depth": 1}
             return self.books[path.split("/")[2]]
+        if path.startswith("/markets/"):
+            return {"market": {"ticker": path.split("/")[-1], "exchange_index": self.exchange_index}}
+        if path == "/series/KXBTC15M":
+            return {"series": {"ticker": "KXBTC15M", "exchange_index": self.exchange_index}}
         if path.startswith("/portfolio/orders/"):
             return {"order": self.orders[path.split("/")[-1]]}
         raise AssertionError((method, path))
@@ -88,7 +98,7 @@ class LiveOrdersTest(unittest.TestCase):
                                  {"side": side, "price": 0.4, "n": 40, "confidence": .52})
 
     def orders(self):
-        return {o["ticker"]: o for o in app.snapshot()["execution"]["orders"]}
+        return {o["ticker"]: o for o in reversed(app.snapshot()["execution"]["orders"])}
 
     def test_yes_no_caps_and_concurrent_duplicates(self):
         with ThreadPoolExecutor(3) as pool:
@@ -102,6 +112,44 @@ class LiveOrdersTest(unittest.TestCase):
         self.signal("KXBTC15M-C")
         self.assertEqual(len(self.api.posts), 2)
         self.assertEqual(self.orders()["KXBTC15M-C"]["state"], "skipped")
+
+    def test_combined_balance_cannot_fund_a_market_on_an_empty_exchange(self):
+        self.api.balance = "0.00"
+        self.api.exchange_index = 4  # Read the actual market assignment.
+        self.signal()
+        self.assertEqual(self.api.balance_queries, [{"subaccount": 0, "exchange_index": 4}])
+        self.assertFalse(self.api.posts)
+        snap = app.snapshot()["execution"]
+        self.assertEqual((snap["balance"], snap["balance_index"]), (0, 4))
+        self.assertEqual(snap["orders"][0]["state"], "skipped")
+        self.assertIn("BTC exchange cash $0.00", snap["orders"][0]["details"])
+
+    def test_missing_exchange_assignment_cannot_reuse_an_old_balance(self):
+        self.execution.refresh_display_balance()
+        self.assertEqual(app.snapshot()["execution"]["balance_index"], 2)
+        self.api.exchange_index = None
+        self.signal()
+        snap = app.snapshot()["execution"]
+        self.assertFalse(self.api.posts)
+        self.assertIsNone(snap["balance"])
+        self.assertIn("unavailable", snap["connection"])
+        self.assertEqual(snap["orders"][0]["state"], "skipped")
+        self.assertEqual(len(self.api.balance_queries), 1)
+
+    def test_display_reads_series_but_order_checks_the_market_and_reserves_fee_room(self):
+        self.execution.refresh_display_balance()
+        self.api.exchange_index = 3
+        self.execution.per_order = 24_000_000
+        self.execution.per_day = 2_000_000_000
+        for suffix, cash, count in [("LOW", "20.52", "26.00"), ("ENOUGH", "20.87", "27.00")]:
+            ticker = "KXBTC15M-" + suffix
+            self.api.set_asks(ticker, ".76", ".25")
+            self.api.balance = cash
+            now = time.time()
+            self.execution.on_signal(engine.db, 1, ticker, now + 60, now,
+                                     {"side": "YES", "price": .76, "n": 27, "confidence": .88})
+            self.assertEqual(self.api.posts[-1]["count"], count)
+            self.assertEqual(self.api.balance_queries[-1], {"subaccount": 0, "exchange_index": 3})
 
     def test_timeout_restart_recovers_partial_without_resubmit(self):
         self.api.submit_error = TimeoutError()
@@ -269,21 +317,17 @@ class LiveOrdersTest(unittest.TestCase):
         first = app.snapshot()
         self.confirm_last()
         engine.cycle()  # Too soon.
+        self.assertEqual(len(self.api.posts), 1)
         clock.return_value += 15
         self.market.update(no_ask_dollars=".36", yes_ask_dollars=".65", no_ask_size_fp="1")
-        engine.cycle()  # Insufficient depth for a fresh paper-sized signal.
-        self.market["no_ask_size_fp"] = "500"
-        self.chart["direction"] = "MIXED"
-        engine.cycle()  # Same side must qualify again.
-        self.chart["direction"] = "DOWN"
-        self.assertEqual(len(self.api.posts), 1)
+        self.chart["direction"] = "DOWN"  # The current chart still supports the paper side.
         self.api.set_asks(self.market["ticker"], ".62", ".39")
         engine.init()  # Resume the open market on the same database.
         with ThreadPoolExecutor(2) as pool:
             list(pool.map(lambda _: engine.cycle(), range(2)))
         self.assertEqual(len(self.api.posts), 2)
         latest, original = app.snapshot()["execution"]["orders"]
-        self.assertEqual((latest["attempt"], latest["signal_price"], latest["price"]), (2, "0.36", "0.39"))
+        self.assertEqual((latest["attempt"], latest["signal_price"], latest["price"]), (2, "0.33", "0.39"))
         self.assertEqual(self.api.posts[-1]["price"], "0.6100")
         self.assertNotEqual(latest["client_id"], original["client_id"])
         # An old reconciliation response cannot finalize the second order.
@@ -297,20 +341,23 @@ class LiveOrdersTest(unittest.TestCase):
         self.assertEqual(last["execution"]["used"], 680000)
         self.assertEqual((last["open_count"], last["cash"], last["recent"]), (1, first["cash"], first["recent"]))
 
-    def test_worker_stops_at_three_even_after_restart(self):
+    def test_worker_retries_past_three_and_stops_at_market_close(self):
         clock = self.retry_market()
-        for attempt in (1, 2, 3):
+        close = time.time() + 240
+        for attempt in range(1, 8):
+            if attempt == 4:
+                engine.init()
             engine.cycle()
             self.assertEqual(len(self.api.posts), attempt)
             self.confirm_last()
             clock.return_value += 15
-        engine.init()
-        engine.cycle()
+        clock.return_value = close
+        engine.record(1, self.market, close, 100, time.time(), self.chart)
         rows = app.snapshot()["execution"]["orders"]
-        self.assertEqual([r["attempt"] for r in rows], [3,2,1])
-        self.assertEqual(len({r["client_id"] for r in rows}), 3)
+        self.assertEqual([r["attempt"] for r in rows], list(range(7, 0, -1)))
+        self.assertEqual(len({r["client_id"] for r in rows}), 7)
         self.assertEqual(app.snapshot()["execution"]["used"], 0)
-        self.assertEqual(len(self.api.posts), 3)
+        self.assertEqual(len(self.api.posts), 7)
 
     def test_retry_waits_for_confirmation_and_rechecks_live_limits(self):
         clock = self.retry_market()
@@ -323,7 +370,7 @@ class LiveOrdersTest(unittest.TestCase):
         self.api.orders["lost"] = dict(ticker=post["ticker"], order_id="lost", status="canceled",
                                        fill_count_fp="0", client_order_id=post["client_order_id"])
         clock.return_value += 30
-        self.api.balance = ".34"
+        self.api.balance = ".35"  # One 33-cent contract and its estimated fee.
         self.api.submit_error = None
         engine.cycle()
         self.assertEqual(len(self.api.posts), 2)
@@ -358,7 +405,7 @@ class LiveOrdersTest(unittest.TestCase):
         engine.cycle()
         self.assertEqual(len(reads), 2)
         self.assertFalse(self.api.posts)
-        self.api.balance = ".41"
+        self.api.balance = ".43"  # One 41-cent contract and its estimated fee.
         self.api.set_asks(self.market["ticker"], ".60", ".41")
         clock.return_value += 1
         engine.cycle()
@@ -373,6 +420,28 @@ class LiveOrdersTest(unittest.TestCase):
         clock.return_value += 30
         engine.cycle()
         self.assertEqual(self.orders()[self.market["ticker"]]["state"], "unconfirmed")
+        self.assertEqual(len(self.api.posts), 1)
+
+    def test_repeated_rate_limits_resume_without_creating_duplicate_orders(self):
+        clock = self.retry_market()
+        ticker = self.market["ticker"]
+        real_call = self.api.call
+        def limited(method, path, **kwargs):
+            if path == "/portfolio/balance":
+                raise live.APIError(429, path)
+            return real_call(method, path, **kwargs)
+
+        with patch.object(self.api, "call", side_effect=limited):
+            for attempt, delay in enumerate((10, 20, 40, 60, 60), 1):
+                engine.cycle()
+                self.assertEqual(self.orders()[ticker]["attempt"], attempt)
+                clock.return_value += delay - 1
+                engine.cycle()
+                self.assertEqual(self.orders()[ticker]["attempt"], attempt)
+                clock.return_value += 1
+        self.assertFalse(self.api.posts)
+        engine.cycle()
+        self.assertEqual(self.orders()[ticker]["attempt"], 6)
         self.assertEqual(len(self.api.posts), 1)
 
     def test_legacy_orders_keep_identity_reservations_and_do_not_replay(self):
@@ -395,17 +464,18 @@ class LiveOrdersTest(unittest.TestCase):
                          {("old",1,"0.33"), ("pending",1,"0.33")})
         self.assertEqual(app.snapshot()["execution"]["used"], 660000)
 
-    def test_flexible_limit_respects_edge_budget_and_fractional_prices(self):
-        def limit(ask, chance, flex=2, affordable="1"):
-            return live.buy_limit(Decimal(ask), Decimal(chance), flex, Decimal(affordable))
-        self.assertEqual(limit(".33",".34"), Decimal(".34"))
-        self.assertEqual(limit(".33",".33"), Decimal(".33"))
-        self.assertIsNone(limit(".33",".3299"))
-        self.assertEqual(limit(".332",".332"), Decimal(".332"))
-        self.assertEqual(limit(".36",".60"), Decimal(".38"))
-        self.assertEqual(limit(".362",".60",0), Decimal(".362"))
-        self.assertEqual(limit(".36",".60",2,".37"), Decimal(".37"))
-        self.assertEqual(limit(".90",".915"), Decimal(".91"))
+    def test_flexible_limit_respects_budget_fees_and_fractional_prices(self):
+        def limit(ask, flex=2, affordable="1", cash=1_000_000, paper=None):
+            return live.buy_limit(Decimal(ask), flex, Decimal(affordable), cash, paper_price=Decimal(paper or ask))
+        self.assertEqual(limit(".33"), Decimal(".35"))
+        self.assertEqual(limit(".362", flex=0), Decimal(".362"))
+        self.assertEqual(limit(".36", affordable=".37"), Decimal(".37"))
+        self.assertEqual(limit(".36", cash=380_000), Decimal(".36"))
+        self.assertEqual(limit(".90"), Decimal(".92"))
+        self.assertEqual(limit(".99", flex=10), Decimal(".99"))
+        self.assertEqual(limit(".61", flex=99, paper=".52"), Decimal(".62"))
+        self.assertEqual(limit(".6225", flex=99, paper=".5225"), Decimal(".6225"))
+        self.assertIsNone(limit(".6226", flex=0, paper=".5225"))
 
     def test_fresh_yes_ask_and_depth_before_submit(self):
         ticker = "KXBTC15M-A"
@@ -444,21 +514,70 @@ class LiveOrdersTest(unittest.TestCase):
         engine.cycle()
         self.assertEqual(self.api.posts[0]["price"], "0.6100")
 
-    def test_75_cent_ask_with_75_percent_forecast_from_scan_to_live(self):
+    def test_drop_requires_new_forecast_and_current_direction_without_changing_paper(self):
+        clock = self.retry_market()
+        ticker = self.market["ticker"]
+        self.market.update(no_ask_dollars=".52", yes_ask_dollars=".49")
+        self.api.set_asks(ticker, ".19", ".82")
+        with patch.object(engine, "chart_signal", return_value=(.40, [1,0,0,0,0])):
+            engine.cycle()
+        def paper_records():
+            with engine.db() as c:
+                return tuple(tuple(tuple(row) for row in c.execute("SELECT * FROM " + table))
+                             for table in ("observations", "confidence_samples", "confidence_policy"))
+        original = paper_records()
+        self.assertEqual(app.snapshot()["open_count"], 1)
+        self.api.set_asks(ticker, ".79", ".22")
+        for direction, yes, reason in (("DOWN", .85, "15.0%"),
+                                       ("UP", .40, "chart"),
+                                       ("DOWN", .78, "estimated fees")):
+            clock.return_value += 10
+            self.chart["direction"] = direction
+            with patch.object(engine, "chart_signal", return_value=(yes, [1,0,0,0,0])):
+                engine.cycle()
+            self.assertFalse(self.api.posts)
+            self.assertIn(reason, self.orders()[ticker]["details"])
+            self.assertEqual(paper_records(), original)
+            self.assertEqual(app.snapshot()["execution"]["used"], 0)
+        clock.return_value += 10
+        with patch.object(engine, "chart_signal", return_value=(.60, [1,0,0,0,0])):
+            engine.cycle()
+        self.assertEqual([(p["side"], p["price"]) for p in self.api.posts], [("ask", "0.7800")])
+        self.assertEqual(paper_records(), original)
+
+    def test_paper_accepts_break_even_while_live_waits_for_fee_coverage(self):
         self.retry_market()
         self.market.update(no_ask_dollars=".75", yes_ask_dollars=".26")
         self.api.set_asks(self.market["ticker"], ".26", ".75")
+        with patch.object(engine, "chart_signal", return_value=(.251, [1,0,0,0,0])):
+            engine.cycle()
+        self.assertEqual(app.snapshot()["open_count"], 0)
         with patch.object(engine, "chart_signal", return_value=(.25, [1,0,0,0,0])):
             engine.cycle()
-        self.assertEqual(len(self.api.posts), 1)
-        self.assertEqual(self.orders()[self.market["ticker"]]["price"], "0.75")
-        self.assertEqual(self.api.posts[0]["side"], "ask")
-
-    def test_live_quote_loses_edge_after_signal(self):
-        self.api.set_asks("KXBTC15M-A", ".53", ".48")
-        self.signal()
+        self.assertEqual(app.snapshot()["open_count"], 1)
         self.assertFalse(self.api.posts)
-        self.assertIn("52.00%", self.orders()["KXBTC15M-A"]["details"])
+        self.assertIn("estimated fees", self.orders()[self.market["ticker"]]["details"])
+
+    def test_fourth_try_buys_at_original_paper_price_plus_ten_cents(self):
+        clock = self.retry_market()
+        ticker = self.market["ticker"]
+        self.market.update(no_ask_dollars=".52", yes_ask_dollars=".49")
+        self.execution.flex_cents = 99
+        with patch.object(engine, "chart_signal", return_value=(.46, [1,0,0,0,0])):
+            for yes, no in ((".19", ".82"), (".38", ".63"), (".39", ".6201")):
+                self.api.set_asks(ticker, yes, no)
+                engine.cycle()
+                self.assertFalse(self.api.posts)
+                self.assertEqual(self.orders()[ticker]["state"], "quote_missed")
+                self.assertEqual(app.snapshot()["execution"]["used"], 0)
+                clock.return_value += 10
+                self.market.update(no_ask_dollars=".82", yes_ask_dollars=".19")
+        engine.init()
+        self.api.set_asks(ticker, ".39", ".62")
+        engine.cycle()
+        row = self.orders()[ticker]
+        self.assertEqual((row["signal_price"], row["price"], row["attempt"]), ("0.52", "0.62", 4))
+        self.assertEqual([(p["side"], p["price"]) for p in self.api.posts], [("ask", "0.3800")])
 
 
 class SigningTest(unittest.TestCase):
