@@ -19,7 +19,10 @@ from urllib.request import Request, urlopen
 
 from strategy import BLOCK, MIN_TRAIN, assess, chart_forecast, chart_side, chart_signal, cost, entry, gains, probability, update
 
-ENTRY_RULE = "All 15 minutes, any contract price"
+ENTRY_RULE = "All 15 minutes, any contract price"  # Stable account key; do not rename.
+MIN_ENTRY_FORECAST = 0.55
+ENTRY_DELAY_SECONDS = 60
+ENTRY_DESCRIPTION = "Minutes 2-15, minimum calibrated forecast 55%"
 
 API = "https://external-api.kalshi.com/trade-api/v2"
 COINBASE = "https://api.exchange.coinbase.com/products/BTC-USD/ticker"
@@ -250,6 +253,7 @@ def record_account(c, a, m, close, spot, now, chart):
         return
     if not 0 < remaining <= 900 or not a["enabled"] or a["rule"] != ENTRY_RULE:
         return
+    entry_open = remaining <= 900 - ENTRY_DELAY_SECONDS
     if forecast_test.due(c, aid, m["ticker"], close, now):
         q = quotes(m)
         strike = float(m["floor_strike"])
@@ -301,8 +305,11 @@ def record_account(c, a, m, close, spot, now, chart):
         for label, weights in (("active", model["active"]), ("rival", model["frozen"])):
             prob = probability(base, weights, x)
             snap[label] = prob
-            snap[label+"_order"] = sized_order(prob,q,20,available,allowed) if count < MAX_POSITIONS else None
-        if not allowed:
+            candidate = sized_order(prob,q,20,available,allowed) if entry_open and count < MAX_POSITIONS else None
+            snap[label+"_order"] = candidate if candidate and candidate["confidence"] >= MIN_ENTRY_FORECAST else None
+        if not entry_open:
+            reason = "Waiting for the first 60 seconds to elapse"
+        elif not allowed:
             reason = "Waiting for the chart direction to agree with the target"
         elif count >= MAX_POSITIONS or available < 20:
             reason = "Waiting for available paper risk budget or daily loss allowance"
@@ -313,10 +320,10 @@ def record_account(c, a, m, close, spot, now, chart):
     snap["entry_rule"] = a["rule"]
     snap["reason"] = reason
     if actual:
-        actual["entry_rule"] = a["rule"]
-        actual = confidence.screen(c, aid, m["ticker"], close, actual, actual["price"])
+        actual["entry_rule"] = ENTRY_DESCRIPTION
+        actual = confidence.screen(c, aid, m["ticker"], close, actual, max(MIN_ENTRY_FORECAST, actual["price"]))
         if actual is None:
-            reason = "Skipped after entry confidence adjustment"
+            reason = "Waiting for calibrated forecast of at least 55% and existing price threshold"
             snap["reason"] = reason
         else:
             confidence.filled(c, aid, m["ticker"], actual)
