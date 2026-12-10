@@ -12,10 +12,16 @@ from urllib.error import HTTPError
 from urllib.parse import quote, urlencode
 from urllib.request import HTTPRedirectHandler, Request, build_opener
 
+
 API_ROOT = "https://external-api.kalshi.com"
 API_PATH = "/trade-api/v2"
 MICROS = 1_000_000
 FRESH_SECONDS = 12
+MAX_ATTEMPTS = 3
+RETRY_INTERVAL = 10
+DEFAULT_FLEX_CENTS = 0
+# Standard KXBTC15M taker fee estimate, applied only when sizing against cash.
+BTC_TAKER_RATE = Decimal("0.07")
 
 
 def number(value):
@@ -46,9 +52,31 @@ def limit_setting(name):
 
 
 class APIError(Exception):
-    def __init__(self, status, operation):
+    def __init__(self, status, operation, reason=""):
         self.status = status
-        super().__init__(f"Kalshi returned HTTP {status} for {operation}")
+        summary = f"Kalshi returned HTTP {status} for {operation}"
+        super().__init__(f"{reason} (HTTP {status})" if reason else summary)
+
+
+def rejection_reason(response):
+    # The exchange wraps most errors in "error". Request parsing errors use the root.
+    try:
+        payload = json.loads(response.read(8192))
+    except (ValueError, OSError, HTTPException, RecursionError):
+        return ""
+    if not isinstance(payload, dict):
+        return ""
+    error = payload.get("error")
+    if not isinstance(error, dict):
+        error = {}
+    parts = []
+    for field in ("code", "message", "details"):
+        value = error.get(field) or payload.get(field)
+        if isinstance(value, str):
+            value = " ".join(value.split())[:300]
+            if value and value not in parts:
+                parts.append(value)
+    return " · ".join(parts)
 
 
 class NoRedirect(HTTPRedirectHandler):
@@ -127,8 +155,11 @@ class Kalshi:
                     raise ValueError("Unexpected Kalshi response")
                 return data
         except HTTPError as exc:
-            exc.close()
-            raise APIError(exc.code, path) from None
+            try:
+                reason = rejection_reason(exc)
+            finally:
+                exc.close()
+            raise APIError(exc.code, path, reason) from None
 
     def pages(self, path, field, **filters):
         query = dict(subaccount=0, limit=100, **filters)
@@ -171,11 +202,24 @@ def check_render_disk(db_path):
 
 
 def init(c):
+    columns = {r[1] for r in c.execute("PRAGMA table_info(live_orders)")}
+    migrate = bool(columns) and "attempt" not in columns
+    if migrate:
+        c.execute("ALTER TABLE live_orders RENAME TO live_orders_legacy")
     c.execute("""CREATE TABLE IF NOT EXISTS live_orders (
-        ticker TEXT PRIMARY KEY, client_id TEXT NOT NULL UNIQUE, opened REAL NOT NULL,
+        ticker TEXT NOT NULL, attempt INTEGER NOT NULL, account_id INTEGER, signal_price TEXT NOT NULL,
+        client_id TEXT NOT NULL UNIQUE, opened REAL NOT NULL,
         side TEXT NOT NULL, price TEXT NOT NULL, requested INTEGER NOT NULL DEFAULT 0,
         reserved INTEGER NOT NULL DEFAULT 0, state TEXT NOT NULL, details TEXT NOT NULL DEFAULT '',
-        exchange_id TEXT, filled TEXT, principal INTEGER, fees INTEGER, checked REAL NOT NULL DEFAULT 0)""")
+        exchange_id TEXT, filled TEXT, principal INTEGER, fees INTEGER, checked REAL NOT NULL DEFAULT 0,
+        PRIMARY KEY(ticker,attempt))""")
+    if migrate:
+        fields = ("ticker,client_id,opened,side,price,requested,reserved,state,details,"
+                  "exchange_id,filled,principal,fees,checked")
+        # Old journal entries have no session identity. Keep their history and reservations.
+        c.execute(f"""INSERT INTO live_orders ({fields},attempt,signal_price)
+                      SELECT {fields},1,price FROM live_orders_legacy""")
+        c.execute("DROP TABLE live_orders_legacy")
     c.execute("CREATE INDEX IF NOT EXISTS live_orders_by_time ON live_orders(opened)")
 
 
@@ -192,11 +236,64 @@ def order_body(ticker, side, price, count, client_id):
                 self_trade_prevention_type="taker_at_cross", client_order_id=client_id)
 
 
+def next_attempt(c, ticker, account, side, sampled):
+    last = c.execute("""SELECT attempt,state,opened,account_id,side FROM live_orders
+                        WHERE ticker=? ORDER BY attempt DESC LIMIT 1""", (ticker,)).fetchone()
+    if last is None:
+        return 1
+    if (last["state"] in ("unfilled", "quote_missed", "rate_limited") and last["account_id"] == account and last["side"] == side
+            and last["attempt"] < MAX_ATTEMPTS):
+        delay = RETRY_INTERVAL * 2 ** (last["attempt"] - 1) if last["state"] == "rate_limited" else RETRY_INTERVAL
+        if sampled >= last["opened"] + delay:
+            return last["attempt"] + 1
+    return None
+
+
+def orderbook_quotes(data):
+    book = data["orderbook_fp"]
+    quotes = {}
+    for side, bids in (("YES", book["no_dollars"]), ("NO", book["yes_dollars"])):
+        if not bids:
+            raise ValueError("Empty order book")
+        bid, quantity = bids[-1]
+        bid, quantity = number(bid), number(quantity)
+        if not 0 < bid < 1 or bid != bid.quantize(Decimal(".0001")) or quantity <= 0:
+            raise ValueError("Invalid order book level")
+        quotes[side] = (1 - bid, int(quantity))
+    return quotes
+
+
+def cash_contracts(cash, price):
+    # Round available cash down to cents so a fee rounded up cannot exceed it.
+    cash_dollars = Decimal(cash // 10_000) / 100
+    unit_cost = price + BTC_TAKER_RATE * price * (1 - price)
+    return int(cash_dollars // unit_cost)
+
+
+def buy_limit(ask, confidence, flex_cents, affordable, cash=None):
+    ceiling = min(ask + Decimal(flex_cents) / 100, affordable)
+
+    def qualifies(price):
+        return round(confidence - price, 12) >= 0 and (cash is None or cash_contracts(cash, price) >= 1)
+
+    if ask > ceiling or not qualifies(ask):
+        return None
+    # Whole-cent prices are valid across the supported tick schedules. A valid
+    # displayed fractional-cent ask can also be used as quoted.
+    for cents in range(min(99, int(ceiling * 100)), int(ask * 100), -1):
+        price = Decimal(cents) / 100
+        if qualifies(price):
+            return price
+    return ask
+
+
 class Execution:
-    def __init__(self, mode="paper", api=None, per_order=0, per_day=0):
+    def __init__(self, mode="paper", api=None, per_order=0, per_day=0, flex_cents=DEFAULT_FLEX_CENTS):
         self.mode, self.api = mode, api
         self.per_order, self.per_day = per_order, per_day
+        self.flex_cents = flex_cents
         self.balance = None
+        self.balance_index = None
         self.balance_at = None
         self.connection = "Waiting for the first balance check"
         self.next_check = 0
@@ -212,6 +309,12 @@ class Execution:
             raise ValueError("Set DASHBOARD_PASSWORD for access to your Kalshi account dashboard.")
         per_order = limit_setting("LIVE_MAX_ORDER_USD") if mode == "live" else 0
         per_day = limit_setting("LIVE_MAX_DAILY_SPEND_USD") if mode == "live" else 0
+        flex = DEFAULT_FLEX_CENTS
+        if mode == "live":
+            setting = os.getenv("LIVE_PRICE_FLEX_CENTS", str(DEFAULT_FLEX_CENTS)).strip()
+            if not re.fullmatch(r"[0-9]{1,2}", setting):
+                raise ValueError("Set LIVE_PRICE_FLEX_CENTS to a whole number from 0 to 99.")
+            flex = int(setting)
         try:
             api = Kalshi.from_env()
         except ValueError as exc:
@@ -220,12 +323,27 @@ class Execution:
             check = cls("check")
             check.connection = str(exc)
             return check
-        return cls(mode, api, per_order, per_day)
+        return cls(mode, api, per_order, per_day, flex)
 
-    def read_balance(self):
-        data = self.api.call("GET", "/portfolio/balance", query={"subaccount": 0})
-        cash = micros(data["balance_dollars"]) if "balance_dollars" in data else micros(number(data["balance"]) / 100)
+    def read_balance(self, ticker=None):
+        self.next_check = time.time() + 60
+        if ticker is None:
+            path, field, expected = "/series/KXBTC15M", "series", "KXBTC15M"
+        else:
+            path, field, expected = "/markets/" + quote(ticker, safe=""), "market", ticker
+        try:
+            metadata = self.api.call("GET", path)[field]
+            index = metadata["exchange_index"]
+            if metadata["ticker"] != expected or type(index) is not int or index < 0:
+                raise ValueError("Invalid exchange assignment")
+            data = self.api.call("GET", "/portfolio/balance", query={"subaccount": 0, "exchange_index": index})
+            cash = micros(data["balance_dollars"]) if "balance_dollars" in data else micros(number(data["balance"]) / 100)
+        except READ_ERRORS as exc:
+            self.balance = self.balance_index = self.balance_at = None
+            self.connection = "BTC exchange cash unavailable. " + issue(exc)
+            raise
         self.balance = cash
+        self.balance_index = index
         self.balance_at = time.time()
         self.connection = "Production balance verified"
         return cash
@@ -235,22 +353,54 @@ class Execution:
             return
         if not ticker.startswith("KXBTC15M-") or order["side"] not in ("YES", "NO"):
             return
-        price = number(order["price"])
-        if not 0 < price < 1 or price != price.quantize(Decimal(".0001")):
+        signal_ask = number(order["price"])
+        if not 0 < signal_ask < 1 or signal_ask != signal_ask.quantize(Decimal(".0001")):
             return
-        client_id = str(uuid.uuid5(uuid.NAMESPACE_URL, "kalshi:btc-anytime:primary:" + ticker))
+        attempt = order.get("live_attempt", 1)
+        with db() as c:
+            if attempt != next_attempt(c, ticker, account, order["side"], sampled):
+                return
+        confidence = number(order["confidence"])
+        identity = "kalshi:btc-anytime:primary:" + ticker
+        if attempt > 1:
+            identity += f":attempt:{attempt}"
+        client_id = str(uuid.uuid5(uuid.NAMESPACE_URL, identity))
         reason = ""
         cash = 0
+        limited = None
         try:
-            cash = self.read_balance()
+            cash = self.read_balance(ticker)
             if next(self.api.pages("/portfolio/positions", "market_positions", ticker=ticker,
                                    count_filter="position"), None) is not None:
                 reason = "An existing Kalshi position uses this market."
             elif next(self.api.pages("/portfolio/orders", "orders", ticker=ticker, status="resting"), None) is not None:
                 reason = "A resting Kalshi order uses this market."
         except READ_ERRORS as exc:
-            reason = issue(exc)
+            if isinstance(exc, APIError) and exc.status == 429:
+                limited = issue(exc)
+            else:
+                reason = issue(exc)
+        book_ask = None
+        depth = 0
+        quote_issue = ""
+        if not reason and not limited:
+            try:
+                path = "/markets/" + quote(ticker, safe="") + "/orderbook"
+                book = orderbook_quotes(self.api.call("GET", path, query={"depth": 1}))
+                book_ask, depth = book[order["side"]]
+                spread = book["YES"][0] + book["NO"][0] - 1
+                if not 0 <= spread <= Decimal(".10"):
+                    quote_issue = "Live spread outside the strategy range."
+                elif depth < 1:
+                    quote_issue = "Less than one contract available at the live ask."
+            except READ_ERRORS as exc:
+                if isinstance(exc, APIError) and exc.status == 429:
+                    limited = issue(exc)
+                else:
+                    quote_issue = "Live order book unavailable. " + issue(exc)
         with db(True) as c:
+            if attempt != next_attempt(c, ticker, account, order["side"], sampled):
+                return
             now = time.time()
             row = c.execute("""SELECT a.enabled FROM anytime_accounts a WHERE a.id=? AND NOT EXISTS
                                (SELECT 1 FROM anytime_accounts b WHERE b.rule=a.rule AND b.session>a.session)""",
@@ -259,24 +409,47 @@ class Execution:
                 reason = "Entries paused or paper session changed."
             if now >= close or not 0 <= now - sampled <= FRESH_SECONDS:
                 reason = "Signal expired before submission."
-            budget = min(self.per_order, self.per_day - day_used(c, now), cash)
-            count = min(order["n"], max(0, budget) // micros(price))
-            if not count and not reason:
-                reason = "Insufficient live balance or remaining order/daily budget."
-            # Commit before sending. Only the winning worker may transmit this ticker,
+            budget = min(self.per_order, self.per_day - day_used(c, now), cash, order["n"] * micros(signal_ask))
+            count = 0
+            price = None
+            if not reason and not quote_issue and not limited:
+                if cash_contracts(cash, book_ask) == 0:
+                    reason = (f"BTC exchange cash ${Decimal(cash) / MICROS:.2f} cannot cover "
+                              f"one contract at ${book_ask:.4f} plus estimated fees.")
+                elif budget < micros(book_ask):
+                    reason = "Remaining order or daily budget cannot cover one contract."
+                else:
+                    price = buy_limit(book_ask, confidence, self.flex_cents, Decimal(budget) / MICROS, cash)
+                    if price is None:
+                        quote_issue = f"Live ask ${book_ask} exceeds the adjusted forecast of {confidence:.2%}."
+                    else:
+                        count = min(order["n"], depth, budget // micros(price), cash_contracts(cash, price))
+            state = "unconfirmed"
+            if reason:
+                state = "skipped"
+            elif limited:
+                state = "rate_limited"
+                reason = limited + ". No order sent."
+                if attempt < MAX_ATTEMPTS:
+                    reason += " Will recheck if the trade still qualifies."
+                else:
+                    reason += " Market attempt limit reached."
+            elif quote_issue:
+                state = "quote_missed"
+            # Commit before sending. Only the winning worker may transmit this attempt,
             # even if the response is lost or the process dies immediately afterward.
             inserted = c.execute("""INSERT OR IGNORE INTO live_orders
-                (ticker,client_id,opened,side,price,requested,reserved,state,details)
-                VALUES(?,?,?,?,?,?,?,?,?)""",
-                (ticker, client_id, now, order["side"], str(price), count if not reason else 0,
-                 count * micros(price) if not reason else 0, "skipped" if reason else "unconfirmed", reason))
-            if reason or inserted.rowcount != 1:
+                (ticker,attempt,account_id,signal_price,client_id,opened,side,price,requested,reserved,state,details)
+                VALUES(?,?,?,?,?,?,?,?,?,?,?,?)""",
+                (ticker, attempt, account, str(signal_ask), client_id, now, order["side"], str(price or book_ask or signal_ask),
+                 count, count * micros(price) if count else 0, state, reason or quote_issue))
+            if not count or inserted.rowcount != 1:
                 return
         # SQLite can block on commit. Recheck freshness immediately before transmission.
         if time.time() >= min(close, sampled + FRESH_SECONDS):
             with db(True) as c:
                 c.execute("""UPDATE live_orders SET state='skipped',reserved=0,requested=0,
-                             details='Signal expired before submission.' WHERE ticker=? AND state='unconfirmed'""", (ticker,))
+                             details='Signal expired before submission.' WHERE client_id=? AND state='unconfirmed'""", (client_id,))
             return
         body = order_body(ticker, order["side"], price, count, client_id)
         state, detail, exchange_id = "unconfirmed", "Checking exchange order history.", None
@@ -294,7 +467,7 @@ class Execution:
         with db(True) as c:
             c.execute("""UPDATE live_orders SET state=?,details=?,exchange_id=?,
                          reserved=CASE WHEN ?='rejected' THEN 0 ELSE reserved END
-                         WHERE ticker=? AND state='unconfirmed'""", (state, detail, exchange_id, state, ticker))
+                         WHERE client_id=? AND state='unconfirmed'""", (state, detail, exchange_id, state, client_id))
 
     def reconcile(self, db, row):
         if row["exchange_id"]:
@@ -335,19 +508,22 @@ class Execution:
         state = "filled" if n == row["requested"] else "partial" if n else "unfilled"
         with db(True) as c:
             c.execute("""UPDATE live_orders SET state=?,details='',exchange_id=?,filled=?,principal=?,fees=?
-                         WHERE ticker=? AND state IN ('unconfirmed','confirming')""",
-                      (state, order["order_id"], str(n), micros(principal), micros(fees), row["ticker"]))
+                         WHERE client_id=? AND state IN ('unconfirmed','confirming')""",
+                      (state, order["order_id"], str(n), micros(principal), micros(fees), row["client_id"]))
 
-    def poll(self, db):
-        if self.api is None:
-            return
-        now = time.time()
-        if now >= self.next_check:
-            self.next_check = now + 60
+    def refresh_display_balance(self):
+        if self.api is not None and time.time() >= self.next_check:
             try:
                 self.read_balance()
-            except READ_ERRORS as exc:
-                self.connection = issue(exc)
+            except READ_ERRORS:
+                pass  # read_balance sets the dashboard status for failures on either path.
+
+    def poll(self, db, *, refresh_balance=True):
+        if self.api is None:
+            return
+        if refresh_balance:
+            self.refresh_display_balance()
+        now = time.time()
         with db() as c:
             rows = c.execute("""SELECT * FROM live_orders WHERE state IN ('unconfirmed','confirming')
                                 AND checked<=? ORDER BY checked, opened DESC LIMIT 3""", (now - 20,)).fetchall()
@@ -359,14 +535,16 @@ class Execution:
                 detail = issue(exc)
             with db(True) as c:
                 c.execute("""UPDATE live_orders SET checked=?,details=CASE WHEN ?='' THEN details ELSE ? END
-                             WHERE ticker=? AND state IN ('unconfirmed','confirming')""",
-                          (now, detail, detail, row["ticker"]))
+                             WHERE client_id=? AND state IN ('unconfirmed','confirming')""",
+                          (now, detail, detail, row["client_id"]))
 
     def snapshot(self, c):
-        rows = c.execute("""SELECT ticker, side, opened, state, details, price, requested, filled,
+        rows = c.execute("""SELECT ticker, attempt, signal_price, side, opened, state, details, price, requested, filled,
                                    principal, fees, exchange_id, client_id FROM live_orders ORDER BY opened DESC LIMIT 50""")
         return dict(mode=self.mode, connection=self.connection, balance=self.balance, balance_at=self.balance_at,
+                    balance_index=self.balance_index,
                     per_order=self.per_order, per_day=self.per_day, used=day_used(c, time.time()),
+                    max_attempts=MAX_ATTEMPTS, flex_cents=self.flex_cents,
                     orders=[dict(r) for r in rows])
 
 

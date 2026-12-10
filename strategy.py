@@ -2,11 +2,6 @@
 import math
 from decimal import Decimal
 
-def required_edge(price):
-    # Keep the usual margin where possible and scale it near the $1 payout.
-    return round(min(.12, (1 - price) / 2), 12)
-
-
 MIN_TRAIN = 30
 BLOCK = 40
 
@@ -100,7 +95,7 @@ def entry(p_yes, quotes, cap, allowed=("YES","NO"), minimum=0):
             continue
         paid, fee = cost(price, n)
         edge = round(p - paid / n,12)
-        if paid >= minimum and edge >= required_edge(price):
+        if paid >= minimum and edge >= 0:
             choices.append((edge, dict(side=side, price=price, n=n, paid=paid, fee=fee, confidence=p)))
     return max(choices, key=lambda pair: pair[0])[1] if choices else None
 
